@@ -243,8 +243,8 @@ class _HomeShellState extends State<HomeShell> {
     final pages = [
       HomePage(store: widget.store),
       ProductsPage(store: widget.store),
+      FavoritesPage(store: widget.store),
       CartPage(store: widget.store),
-      OrdersPage(store: widget.store),
       ProfilePage(store: widget.store)
     ];
     return Directionality(
@@ -252,54 +252,123 @@ class _HomeShellState extends State<HomeShell> {
           widget.store.english ? TextDirection.ltr : TextDirection.rtl,
       child: Scaffold(
         body: SafeArea(child: pages[tab]),
-        bottomNavigationBar: NavigationBar(
-          selectedIndex: tab,
-          onDestinationSelected: (value) => setState(() => tab = value),
-          destinations: const [
-            NavigationDestination(
-                icon: Icon(Icons.home_outlined),
-                selectedIcon: Icon(Icons.home),
-                label: 'الرئيسية'),
-            NavigationDestination(
-                icon: Icon(Icons.storefront_outlined),
-                selectedIcon: Icon(Icons.storefront),
-                label: 'المتجر'),
-            NavigationDestination(
-                icon: Icon(Icons.shopping_bag_outlined),
-                selectedIcon: Icon(Icons.shopping_bag),
-                label: 'السلة'),
-            NavigationDestination(
-                icon: Icon(Icons.receipt_long_outlined),
-                selectedIcon: Icon(Icons.receipt_long),
-                label: 'الطلبات'),
-            NavigationDestination(
-                icon: Icon(Icons.person_outline),
-                selectedIcon: Icon(Icons.person),
-                label: 'حسابي'),
-          ],
-        ),
+        bottomNavigationBar: _RoyalBottomBar(
+            selected: tab,
+            cartCount: widget.store.cart.values.fold(0, (a, b) => a + b),
+            onSelected: (value) => setState(() => tab = value)),
       ),
     );
   }
 }
 
+class _RoyalBottomBar extends StatelessWidget {
+  const _RoyalBottomBar(
+      {required this.selected,
+      required this.cartCount,
+      required this.onSelected});
+  final int selected;
+  final int cartCount;
+  final ValueChanged<int> onSelected;
+  @override
+  Widget build(BuildContext context) {
+    final items = [
+      (Icons.home_rounded, 'الرئيسية'),
+      (Icons.storefront_rounded, 'المتجر'),
+      (Icons.favorite_rounded, 'المفضلة'),
+      (Icons.shopping_bag_rounded, 'السلة'),
+      (Icons.person_rounded, 'حسابي')
+    ];
+    return Container(
+      decoration: const BoxDecoration(
+          color: Color(0xFF0D0A14),
+          border: Border(top: BorderSide(color: Color(0xFF34204F)))),
+      padding: const EdgeInsets.fromLTRB(8, 9, 8, 10),
+      child: Row(mainAxisAlignment: MainAxisAlignment.spaceAround, children: [
+        for (var i = 0; i < items.length; i++)
+          Expanded(
+              child: InkWell(
+                  onTap: () => onSelected(i),
+                  borderRadius: BorderRadius.circular(18),
+                  child: Column(mainAxisSize: MainAxisSize.min, children: [
+                    Stack(clipBehavior: Clip.none, children: [
+                      Icon(items[i].$1,
+                          size: 22,
+                          color: selected == i ? royalPurple : Colors.white54),
+                      if (i == 3 && cartCount > 0)
+                        Positioned(
+                            right: -9,
+                            top: -8,
+                            child: Container(
+                                padding: const EdgeInsets.symmetric(
+                                    horizontal: 5, vertical: 2),
+                                decoration: const BoxDecoration(
+                                    color: Colors.pinkAccent,
+                                    shape: BoxShape.circle),
+                                child: Text('$cartCount',
+                                    style: const TextStyle(
+                                        fontSize: 9,
+                                        color: Colors.white,
+                                        fontWeight: FontWeight.bold))))
+                    ]),
+                    const SizedBox(height: 4),
+                    Text(items[i].$2,
+                        style: TextStyle(
+                            fontSize: 10,
+                            color: selected == i ? royalPurple : Colors.white54,
+                            fontWeight: selected == i
+                                ? FontWeight.bold
+                                : FontWeight.normal)),
+                  ]))),
+      ]),
+    );
+  }
+}
+
 class ShellHeader extends StatelessWidget {
-  const ShellHeader({super.key, required this.title, this.action});
+  const ShellHeader(
+      {super.key, required this.title, this.action, this.showBrand = false});
   final String title;
   final Widget? action;
+  final bool showBrand;
   @override
   Widget build(BuildContext context) => Padding(
-        padding: const EdgeInsets.fromLTRB(20, 18, 20, 12),
-        child: Row(children: [
-          Expanded(
-              child: Text(title,
-                  style: Theme.of(context)
-                      .textTheme
-                      .headlineSmall
-                      ?.copyWith(fontWeight: FontWeight.w800))),
-          if (action != null) action!
-        ]),
-      );
+      padding: const EdgeInsets.fromLTRB(20, 18, 20, 12),
+      child: Row(children: [
+        Expanded(
+            child: showBrand
+                ? Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                        const Text('MØSTAĦ',
+                            style: TextStyle(
+                                fontSize: 26,
+                                fontWeight: FontWeight.w900,
+                                letterSpacing: 2,
+                                color: Colors.white)),
+                        Text('ROYAL ULTRA STORE',
+                            style: TextStyle(
+                                fontSize: 9,
+                                letterSpacing: 2.2,
+                                color: royalPurple,
+                                fontWeight: FontWeight.bold))
+                      ])
+                : Text(title,
+                    style: Theme.of(context)
+                        .textTheme
+                        .headlineSmall
+                        ?.copyWith(fontWeight: FontWeight.w800))),
+        if (showBrand) ...[
+          IconButton(
+              onPressed: () {},
+              icon: const Badge(
+                  label: Text('3'),
+                  child: Icon(Icons.notifications_none_rounded))),
+          IconButton(
+              onPressed: () {},
+              icon: const Icon(Icons.account_circle_outlined, size: 27))
+        ],
+        if (action != null) action!,
+      ]));
 }
 
 class HomePage extends StatelessWidget {
@@ -307,73 +376,166 @@ class HomePage extends StatelessWidget {
   final LocalStore store;
   @override
   Widget build(BuildContext context) {
-    final offers = store.products.where((p) => p.offer).toList();
+    final categories = [
+      (Icons.apps_rounded, 'الكل'),
+      (Icons.phone_iphone_rounded, 'تطبيقات'),
+      (Icons.sports_esports_rounded, 'ألعاب'),
+      (Icons.folder_copy_rounded, 'ملفات'),
+      (Icons.music_note_rounded, 'موسيقى'),
+      (Icons.palette_rounded, 'تصميم'),
+      (Icons.auto_awesome_rounded, 'رقمية'),
+      (Icons.local_offer_rounded, 'عروض')
+    ];
+    final featured = store.products.take(4).toList();
     return ListView(padding: const EdgeInsets.only(bottom: 24), children: [
       ShellHeader(
-          title: 'MØSTAĦ',
+          title: '',
+          showBrand: true,
           action: IconButton(
               onPressed: () => store.saveSettings(setEnglish: !store.english),
               icon: const Icon(Icons.language))),
       Padding(
           padding: const EdgeInsets.symmetric(horizontal: 20),
-          child: Text('MOSTASH ROYAL ULTRA',
-              style: Theme.of(context).textTheme.titleMedium?.copyWith(
-                  color: royalPurple,
-                  letterSpacing: 1.8,
-                  fontWeight: FontWeight.bold))),
-      const SizedBox(height: 18),
+          child: _RoyalHero(
+              onTap: () => Navigator.push(
+                  context,
+                  MaterialPageRoute(
+                      builder: (_) => ProductsPage(store: store))))),
+      const SizedBox(height: 24),
+      _SectionTitle(
+          title: 'التصنيفات',
+          action: const Text('عرض الكل',
+              style: TextStyle(color: royalPurple, fontSize: 12))),
       Padding(
           padding: const EdgeInsets.symmetric(horizontal: 20),
-          child: GlassCard(
-              child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                Text(
-                    store.english
-                        ? 'Your royal local store'
-                        : 'متجرك الملكي المحلي',
-                    style: Theme.of(context)
-                        .textTheme
-                        .headlineSmall
-                        ?.copyWith(fontWeight: FontWeight.w800)),
-                const SizedBox(height: 8),
-                Text(
-                    store.english
-                        ? 'Everything stays on your device.'
-                        : 'كل بياناتك محفوظة على جهازك دون خوادم أو اشتراكات.',
-                    style: TextStyle(color: Colors.white.withOpacity(.7))),
-                const SizedBox(height: 16),
-                FilledButton.icon(
-                    onPressed: () {},
-                    icon: const Icon(Icons.auto_awesome),
-                    label: const Text('اكتشف الآن'))
-              ]))),
-      const SizedBox(height: 24),
-      ShellHeader(title: store.english ? 'Featured offers' : 'العروض المميزة'),
-      SizedBox(
-          height: 190,
-          child: ListView.separated(
-              scrollDirection: Axis.horizontal,
-              padding: const EdgeInsets.symmetric(horizontal: 20),
-              itemCount: offers.length,
-              separatorBuilder: (_, __) => const SizedBox(width: 12),
-              itemBuilder: (_, i) => ProductCard(
-                  product: offers[i], store: store, compact: true))),
-      ShellHeader(title: store.english ? 'Categories' : 'التصنيفات'),
-      SizedBox(
-          height: 86,
-          child: ListView(
-              scrollDirection: Axis.horizontal,
-              padding: const EdgeInsets.symmetric(horizontal: 20),
-              children: (const ['الكل', 'رقمي', 'قوالب', 'تصميم', 'ملفات'])
-                  .map((e) => Padding(
-                      padding: const EdgeInsetsDirectional.only(end: 10),
-                      child: Chip(
-                          avatar: const Icon(Icons.grid_view_rounded, size: 17),
-                          label: Text(e))))
-                  .toList())),
+          child: GridView.builder(
+              shrinkWrap: true,
+              physics: const NeverScrollableScrollPhysics(),
+              itemCount: categories.length,
+              gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
+                  crossAxisCount: 4,
+                  crossAxisSpacing: 9,
+                  mainAxisSpacing: 9,
+                  childAspectRatio: .88),
+              itemBuilder: (_, i) => _CategoryTile(
+                  icon: categories[i].$1, label: categories[i].$2))),
+      const SizedBox(height: 26),
+      _SectionTitle(
+          title: 'منتجات مميزة',
+          action: InkWell(
+              onTap: () {},
+              child: const Text('عرض الكل',
+                  style: TextStyle(color: royalPurple, fontSize: 12)))),
+      Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 20),
+          child: GridView.builder(
+              shrinkWrap: true,
+              physics: const NeverScrollableScrollPhysics(),
+              itemCount: featured.length,
+              gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
+                  crossAxisCount: 2,
+                  crossAxisSpacing: 12,
+                  mainAxisSpacing: 12,
+                  childAspectRatio: .64),
+              itemBuilder: (_, i) =>
+                  ProductCard(product: featured[i], store: store))),
     ]);
   }
+}
+
+class _SectionTitle extends StatelessWidget {
+  const _SectionTitle({required this.title, this.action});
+  final String title;
+  final Widget? action;
+  @override
+  Widget build(BuildContext context) => Padding(
+      padding: const EdgeInsets.fromLTRB(20, 0, 20, 12),
+      child: Row(children: [
+        Text(title,
+            style: const TextStyle(fontSize: 19, fontWeight: FontWeight.w800)),
+        const Spacer(),
+        if (action != null) action!
+      ]));
+}
+
+class _RoyalHero extends StatelessWidget {
+  const _RoyalHero({required this.onTap});
+  final VoidCallback onTap;
+  @override
+  Widget build(BuildContext context) => Container(
+      padding: const EdgeInsets.all(20),
+      decoration: BoxDecoration(
+          borderRadius: BorderRadius.circular(28),
+          gradient: const LinearGradient(
+              colors: [Color(0xFF24113F), Color(0xFF0E0A16)],
+              begin: Alignment.topLeft,
+              end: Alignment.bottomRight),
+          border: Border.all(color: royalPurple.withOpacity(.7)),
+          boxShadow: [
+            BoxShadow(
+                color: royalPurple.withOpacity(.18),
+                blurRadius: 24,
+                spreadRadius: 2)
+          ]),
+      child: Row(children: [
+        Expanded(
+            child:
+                Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+          Container(
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+              decoration: BoxDecoration(
+                  color: royalPurple.withOpacity(.2),
+                  borderRadius: BorderRadius.circular(20)),
+              child: const Text('♛  MOSTASH EXCLUSIVE',
+                  style: TextStyle(
+                      color: royalPurple,
+                      fontSize: 10,
+                      fontWeight: FontWeight.bold,
+                      letterSpacing: .5))),
+          const SizedBox(height: 14),
+          const Text('عالمك الرقمي',
+              style: TextStyle(fontSize: 25, fontWeight: FontWeight.w900)),
+          const SizedBox(height: 7),
+          Text('اكتشف منتجات موستاش الملكية.',
+              style: TextStyle(color: Colors.white70, fontSize: 12)),
+          const SizedBox(height: 16),
+          FilledButton(onPressed: onTap, child: const Text('اكتشف المتجر'))
+        ])),
+        const SizedBox(width: 12),
+        Container(
+            width: 80,
+            height: 100,
+            decoration: BoxDecoration(
+                shape: BoxShape.circle,
+                color: royalPurple.withOpacity(.15),
+                boxShadow: [
+                  BoxShadow(color: royalPurple.withOpacity(.45), blurRadius: 32)
+                ]),
+            child: const Center(
+                child: Text('♛',
+                    style: TextStyle(
+                        fontSize: 58,
+                        color: royalPurple,
+                        shadows: [
+                          Shadow(color: Colors.white54, blurRadius: 12)
+                        ]))))
+      ]));
+}
+
+class _CategoryTile extends StatelessWidget {
+  const _CategoryTile({required this.icon, required this.label});
+  final IconData icon;
+  final String label;
+  @override
+  Widget build(BuildContext context) => GlassCard(
+      padding: const EdgeInsets.symmetric(vertical: 12, horizontal: 4),
+      child: Column(mainAxisAlignment: MainAxisAlignment.center, children: [
+        Icon(icon, size: 28, color: royalPurple),
+        const SizedBox(height: 8),
+        Text(label,
+            textAlign: TextAlign.center,
+            style: const TextStyle(fontSize: 11, color: Colors.white70))
+      ]));
 }
 
 class ProductsPage extends StatefulWidget {
@@ -515,6 +677,32 @@ class ProductDetailPage extends StatelessWidget {
             icon: const Icon(Icons.add_shopping_cart),
             label: const Text('إضافة إلى السلة'))
       ]));
+}
+
+class FavoritesPage extends StatelessWidget {
+  const FavoritesPage({super.key, required this.store});
+  final LocalStore store;
+  @override
+  Widget build(BuildContext context) {
+    final items =
+        store.products.where((p) => store.favorites.contains(p.id)).toList();
+    return Column(children: [
+      const ShellHeader(title: 'المفضلة'),
+      Expanded(
+          child: items.isEmpty
+              ? const Center(child: Text('لم تضف منتجات للمفضلة بعد'))
+              : GridView.builder(
+                  padding: const EdgeInsets.all(20),
+                  gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
+                      crossAxisCount: 2,
+                      crossAxisSpacing: 12,
+                      mainAxisSpacing: 12,
+                      childAspectRatio: .64),
+                  itemCount: items.length,
+                  itemBuilder: (_, i) =>
+                      ProductCard(product: items[i], store: store))),
+    ]);
+  }
 }
 
 class CartPage extends StatelessWidget {
