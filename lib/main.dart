@@ -1,12 +1,14 @@
 import 'dart:convert';
+import 'dart:io';
 
 import 'package:flutter/material.dart';
+import 'package:file_picker/file_picker.dart';
 import 'package:image_picker/image_picker.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:url_launcher/url_launcher.dart';
 
 const royalPurple = Color(0xFF9B5CFF);
-const royalBlack = Color(0xFF08070D);
+const royalBlack = Color(0xFF17171D);
 const royalCard = Color(0xFF15121F);
 const ownerPin = String.fromEnvironment('MOSTASH_OWNER_PIN');
 const deviceProfileUrl = String.fromEnvironment('MOSTASH_DEVICE_PROFILE_URL');
@@ -30,6 +32,7 @@ class Product {
       this.stock = 0,
       this.offer = false,
       this.published = true,
+      this.videoPath = '',
       this.ipaBundleId = '',
       this.ipaVersion = '',
       this.ipaStatus = 'غير موقع',
@@ -44,6 +47,7 @@ class Product {
   int stock;
   bool offer;
   bool published;
+  String videoPath;
   String ipaBundleId;
   String ipaVersion;
   String ipaStatus;
@@ -59,6 +63,7 @@ class Product {
         'stock': stock,
         'offer': offer,
         'published': published,
+        'videoPath': videoPath,
         'ipaBundleId': ipaBundleId,
         'ipaVersion': ipaVersion,
         'ipaStatus': ipaStatus,
@@ -75,6 +80,7 @@ class Product {
         stock: json['stock'] as int? ?? 0,
         offer: json['offer'] as bool? ?? false,
         published: json['published'] as bool? ?? true,
+        videoPath: json['videoPath'] as String? ?? '',
         ipaBundleId: json['ipaBundleId'] as String? ?? '',
         ipaVersion: json['ipaVersion'] as String? ?? '',
         ipaStatus: json['ipaStatus'] as String? ?? 'غير موقع',
@@ -270,13 +276,13 @@ class LocalStore extends ChangeNotifier {
     await persist();
   }
 
-  Future<void> checkout() async {
-    if (cart.isEmpty) return;
+  Future<OrderRecord?> placeOrder() async {
+    if (cart.isEmpty) return null;
     final entries = cart.entries.toList();
     if (entries.any((e) {
       final p = products.where((p) => p.id == e.key).firstOrNull;
       return p == null || !p.published || e.value > p.stock;
-    })) return;
+    })) return null;
     final items = entries.map((e) {
       final p = products.firstWhere((p) => p.id == e.key);
       return {
@@ -287,23 +293,27 @@ class LocalStore extends ChangeNotifier {
         'price': p.price
       };
     }).toList();
-    orders.insert(
-        0,
-        OrderRecord(
+    final order = OrderRecord(
             id: 'M-${DateTime.now().millisecondsSinceEpoch}',
             items: items,
             total: total,
             createdAt: DateTime.now(),
             status: 'بانتظار الدفع',
-            paymentMethod: 'تحويل يدوي'));
+            paymentMethod: 'بانتظار اختيار طريقة الدفع');
+    orders.insert(0, order);
     for (final entry in entries) {
       final product = products.firstWhere((p) => p.id == entry.key);
       product.stock -= entry.value;
     }
     cart.clear();
-    addNotification('تم إنشاء الطلب بانتظار مراجعة الدفع');
+    addNotification('تم إنشاء الطلب ${order.id} بانتظار مراجعة الدفع');
     await persist();
     notifyListeners();
+    return order;
+  }
+
+  Future<void> checkout() async {
+    await placeOrder();
   }
 
   Future<void> saveSettings({bool? setEnglish, bool? setDark}) async {
@@ -336,9 +346,26 @@ class MostashRoyalUltra extends StatelessWidget {
             useMaterial3: true,
           ),
           locale: Locale(store.english ? 'en' : 'ar'),
-          home: HomeShell(store: store),
+          home: SplashGate(store: store),
         ),
       );
+}
+
+class SplashGate extends StatefulWidget {
+  const SplashGate({super.key, required this.store});
+  final LocalStore store;
+  @override
+  State<SplashGate> createState() => _SplashGateState();
+}
+
+class _SplashGateState extends State<SplashGate> with SingleTickerProviderStateMixin {
+  late final AnimationController controller = AnimationController(vsync: this, duration: const Duration(milliseconds: 900))..forward();
+  @override
+  void initState() { super.initState(); Future<void>.delayed(const Duration(milliseconds: 1200), () { if (mounted) Navigator.of(context).pushReplacement(MaterialPageRoute(builder: (_) => HomeShell(store: widget.store))); }); }
+  @override
+  void dispose() { controller.dispose(); super.dispose(); }
+  @override
+  Widget build(BuildContext context) => Scaffold(body: Center(child: FadeTransition(opacity: controller, child: Column(mainAxisSize: MainAxisSize.min, children: const [Text('♛', style: TextStyle(fontSize: 80, color: royalPurple)), Text('MØSTAĦ', style: TextStyle(fontSize: 32, fontWeight: FontWeight.w900, letterSpacing: 4)), Text('ROYAL ULTRA', style: TextStyle(color: royalPurple, letterSpacing: 3))])));
 }
 
 class HomeShell extends StatefulWidget {
@@ -442,11 +469,15 @@ class ShellHeader extends StatelessWidget {
       required this.title,
       this.action,
       this.showBrand = false,
-      this.onBrandLongPress});
+      this.onBrandLongPress,
+      this.onNotifications,
+      this.onAccount});
   final String title;
   final Widget? action;
   final bool showBrand;
   final VoidCallback? onBrandLongPress;
+  final VoidCallback? onNotifications;
+  final VoidCallback? onAccount;
   @override
   Widget build(BuildContext context) => Padding(
       padding: const EdgeInsets.fromLTRB(20, 18, 20, 12),
@@ -478,12 +509,12 @@ class ShellHeader extends StatelessWidget {
                         ?.copyWith(fontWeight: FontWeight.w800))),
         if (showBrand) ...[
           IconButton(
-              onPressed: () {},
+              onPressed: onNotifications,
               icon: const Badge(
                   label: Text('3'),
                   child: Icon(Icons.notifications_none_rounded))),
           IconButton(
-              onPressed: () {},
+              onPressed: onAccount,
               icon: const Icon(Icons.account_circle_outlined, size: 27))
         ],
         if (action != null) action!,
@@ -497,14 +528,10 @@ class HomePage extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final categories = [
-      (Icons.apps_rounded, 'الكل'),
-      (Icons.phone_iphone_rounded, 'تطبيقات'),
+      (Icons.local_offer_rounded, 'عروض'),
+      (Icons.music_note_rounded, 'موسيقى'),
       (Icons.sports_esports_rounded, 'ألعاب'),
       (Icons.folder_copy_rounded, 'ملفات'),
-      (Icons.music_note_rounded, 'موسيقى'),
-      (Icons.palette_rounded, 'تصميم'),
-      (Icons.auto_awesome_rounded, 'رقمية'),
-      (Icons.local_offer_rounded, 'عروض')
     ];
     final featured = store.publishedProducts.take(4).toList();
     return ListView(
@@ -514,6 +541,8 @@ class HomePage extends StatelessWidget {
           title: '',
           showBrand: true,
           onBrandLongPress: () => _openOwnerGate(context),
+          onNotifications: () => Navigator.of(context).push(MaterialPageRoute(builder: (_) => NotificationsPage(store: store))),
+          onAccount: () => Navigator.of(context).push(MaterialPageRoute(builder: (_) => ProfilePage(store: store))),
           action: IconButton(
             onPressed: () => store.saveSettings(setEnglish: !store.english),
             icon: const Icon(Icons.language),
@@ -779,7 +808,6 @@ class _ProductsPageState extends State<ProductsPage> {
     final category = widget.category;
     if (category == null || category == 'الكل') return true;
     if (category == 'عروض') return product.offer;
-    if (category == 'رقمية') return product.category == 'رقمي';
     return product.category == category;
   }
 }
@@ -829,20 +857,24 @@ class ProductCard extends StatelessWidget {
                       color: Colors.pinkAccent))
             ]),
             if (!compact)
-              SizedBox(
-                  width: double.infinity,
-                  child: FilledButton(
-                      onPressed: product.stock > 0 && product.published
-                          ? () {
-                              final added = store.addToCart(product);
-                              ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-                                  content: Text(added
-                                      ? 'تمت إضافة المنتج إلى السلة'
-                                      : 'لا تتوفر كمية إضافية من هذا المنتج')));
-                            }
-                          : null,
-                      child:
-                          Text(product.stock > 0 ? 'أضف للسلة' : 'غير متاح'))),
+              Row(children: [
+                Expanded(child: OutlinedButton(
+                  onPressed: product.stock > 0 && product.published ? () {
+                    final added = store.addToCart(product);
+                    ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(added ? 'تمت إضافة المنتج إلى السلة' : 'لا تتوفر كمية إضافية')));
+                  } : null,
+                  child: const Text('أضف للسلة'),
+                )),
+                const SizedBox(width: 6),
+                Expanded(child: FilledButton(
+                  onPressed: product.stock > 0 && product.published ? () async {
+                    if (store.addToCart(product)) {
+                      await Navigator.of(context).push(MaterialPageRoute(builder: (_) => OrderReviewPage(store: store)));
+                    }
+                  } : null,
+                  child: const Text('شراء الآن'),
+                )),
+              ]),
           ]),
         ),
       );
@@ -964,16 +996,62 @@ class CartPage extends StatelessWidget {
                   const TextStyle(fontSize: 22, fontWeight: FontWeight.bold)),
           const SizedBox(height: 12),
           FilledButton(
-              onPressed: () async {
-                await store.checkout();
-                if (context.mounted)
-                  ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
-                      content: Text('تم إنشاء الطلب بانتظار مراجعة الدفع')));
-              },
-              child: const Text('إرسال الطلب')),
+              onPressed: () => Navigator.of(context).push(MaterialPageRoute(
+                  builder: (_) => OrderReviewPage(store: store))),
+              child: const Text('مراجعة الطلب')),
         ])),
     ]);
   }
+}
+
+class OrderReviewPage extends StatelessWidget {
+  const OrderReviewPage({super.key, required this.store});
+  final LocalStore store;
+  @override
+  Widget build(BuildContext context) {
+    final items = store.cart.entries.map((entry) {
+      final product = store.products.where((p) => p.id == entry.key).firstOrNull;
+      return product == null ? null : MapEntry(product, entry.value);
+    }).whereType<MapEntry<Product, int>>().toList();
+    return Scaffold(
+      appBar: AppBar(title: const Text('مراجعة الطلب')),
+      body: ListView(padding: const EdgeInsets.all(20), children: [
+        const Text('راجع المنتجات قبل التأكيد', style: TextStyle(fontSize: 20, fontWeight: FontWeight.bold)),
+        const SizedBox(height: 12),
+        for (final item in items) Card(child: ListTile(title: Text(item.key.name), subtitle: Text('${item.value} × ${item.key.price.toStringAsFixed(2)} ر.س'))),
+        const Divider(),
+        Text('الإجمالي: ${store.total.toStringAsFixed(2)} ر.س', style: const TextStyle(fontSize: 21, fontWeight: FontWeight.bold)),
+        const SizedBox(height: 16),
+        FilledButton.icon(
+          onPressed: items.isEmpty ? null : () async {
+            final order = await store.placeOrder();
+            if (order != null && context.mounted) {
+              await Navigator.of(context).pushReplacement(MaterialPageRoute(builder: (_) => OrderDetailPage(order: order)));
+            }
+          },
+          icon: const Icon(Icons.check_circle_outline),
+          label: const Text('تأكيد وإنشاء الطلب'),
+        ),
+      ]),
+    );
+  }
+}
+
+class OrderDetailPage extends StatelessWidget {
+  const OrderDetailPage({super.key, required this.order});
+  final OrderRecord order;
+  @override
+  Widget build(BuildContext context) => Scaffold(
+    appBar: AppBar(title: const Text('تفاصيل الطلب')),
+    body: ListView(padding: const EdgeInsets.all(20), children: [
+      GlassCard(child: ListTile(leading: const Icon(Icons.receipt_long, color: royalPurple), title: Text(order.id), subtitle: Text('${order.total.toStringAsFixed(2)} ر.س • ${order.status}'))),
+      const SizedBox(height: 16),
+      const Text('مراحل الطلب', style: TextStyle(fontSize: 20, fontWeight: FontWeight.bold)),
+      for (final stage in ['تم إنشاء الطلب', 'بانتظار الدفع', 'قيد المراجعة', 'مكتمل']) ListTile(leading: Icon(Icons.check_circle, color: stage == 'بانتظار الدفع' ? royalPurple : Colors.white38), title: Text(stage), dense: true),
+      const SizedBox(height: 12),
+      const Text('سيظهر تحديث كل مرحلة في الإشعارات وحسابك.'),
+    ]),
+  );
 }
 
 class OrdersPage extends StatelessWidget {
@@ -1002,6 +1080,21 @@ class OrdersPage extends StatelessWidget {
                     },
                   )),
       ]);
+}
+
+class NotificationsPage extends StatelessWidget {
+  const NotificationsPage({super.key, required this.store});
+  final LocalStore store;
+  @override
+  Widget build(BuildContext context) => Scaffold(
+    appBar: AppBar(title: const Text('الإشعارات')),
+    body: store.notifications.isEmpty
+        ? const Center(child: Text('لا توجد إشعارات'))
+        : ListView.builder(
+            padding: const EdgeInsets.all(20),
+            itemCount: store.notifications.length,
+            itemBuilder: (_, index) => Card(child: ListTile(leading: const Icon(Icons.notifications_active, color: royalPurple), title: Text(store.notifications[index])))),
+  );
 }
 
 class ProfilePage extends StatelessWidget {
@@ -1188,6 +1281,11 @@ class AdminPage extends StatelessWidget {
             icon: const Icon(Icons.add),
             label: const Text('إضافة منتج'),
           ),
+          OutlinedButton.icon(
+            onPressed: () => Navigator.of(context).push(MaterialPageRoute(builder: (_) => MediaManagerPage(store: store))),
+            icon: const Icon(Icons.perm_media_outlined),
+            label: const Text('إدارة الوسائط والأكواد'),
+          ),
           for (final order in store.orders) _orderCard(context, order),
           const Divider(),
           for (final product in store.products) _productCard(context, product),
@@ -1261,6 +1359,25 @@ class AdminPage extends StatelessWidget {
       );
 }
 
+class MediaManagerPage extends StatelessWidget {
+  const MediaManagerPage({super.key, required this.store});
+  final LocalStore store;
+  @override
+  Widget build(BuildContext context) => Scaffold(
+    appBar: AppBar(title: const Text('إدارة الوسائط والأكواد')),
+    body: ListView(padding: const EdgeInsets.all(20), children: [
+      const GlassCard(child: Padding(padding: EdgeInsets.all(14), child: Text('اختر منتجًا لتحرير الصورة والفيديو والبيانات الرقمية. تحفظ المسارات محليًا مع المنتج، بينما رفعها إلى التخزين المركزي يتم عبر مسارات Backend المحمية.'))),
+      const SizedBox(height: 12),
+      for (final product in store.products) Card(child: ListTile(
+        leading: Icon(product.imagePath.isEmpty ? Icons.image_not_supported : Icons.image, color: royalPurple),
+        title: Text(product.name),
+        subtitle: Text('${product.imagePath.isEmpty ? 'لا توجد صورة' : 'صورة محفوظة'} • ${product.videoPath.isEmpty ? 'لا يوجد فيديو' : 'فيديو محفوظ'}'),
+        trailing: IconButton(icon: const Icon(Icons.edit), onPressed: () => showDialog(context: context, builder: (_) => ProductEditor(store: store, product: product))),
+      )),
+    ]),
+  );
+}
+
 class ProductEditor extends StatefulWidget {
   const ProductEditor({super.key, required this.store, this.product});
   final LocalStore store;
@@ -1284,6 +1401,7 @@ class _ProductEditorState extends State<ProductEditor> {
   late final ipaDownloadUrl = TextEditingController(text: widget.product?.ipaDownloadUrl ?? '');
   late String ipaStatus = widget.product?.ipaStatus ?? 'غير موقع';
   late String imagePath = widget.product?.imagePath ?? '';
+  late String videoPath = widget.product?.videoPath ?? '';
   late bool published = widget.product?.published ?? true;
   @override
   Widget build(BuildContext context) => AlertDialog(
@@ -1327,12 +1445,28 @@ class _ProductEditorState extends State<ProductEditor> {
             const SizedBox(height: 12),
             OutlinedButton.icon(
                 onPressed: () async {
-                  final file = await ImagePicker()
-                      .pickImage(source: ImageSource.gallery);
-                  if (file != null) setState(() => imagePath = file.path);
+                  try {
+                    final file = await ImagePicker().pickImage(source: ImageSource.gallery, imageQuality: 90);
+                    if (file != null && mounted) setState(() => imagePath = file.path);
+                  } catch (error) {
+                    if (mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('تعذر اختيار الصورة: $error')));
+                  }
                 },
                 icon: const Icon(Icons.photo_library_outlined),
-                label: const Text('اختيار صورة من الألبوم'))
+                label: Text(imagePath.isEmpty ? 'اختيار صورة من الألبوم' : 'تم اختيار الصورة')),
+            OutlinedButton.icon(
+                onPressed: () async {
+                  try {
+                    final result = await FilePicker.platform.pickFiles(type: FileType.video, withData: false);
+                    final file = result?.files.single;
+                    if (file?.path != null && file!.size <= 500 * 1024 * 1024 && mounted) setState(() => videoPath = file.path!);
+                    else if (file != null && mounted) ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('الفيديو أكبر من 500 ميجابايت')));
+                  } catch (error) {
+                    if (mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('تعذر اختيار الفيديو: $error')));
+                  }
+                },
+                icon: const Icon(Icons.video_library_outlined),
+                label: Text(videoPath.isEmpty ? 'اختيار فيديو' : 'تم اختيار الفيديو'))
           ])),
           actions: [
             TextButton(
@@ -1354,6 +1488,7 @@ class _ProductEditorState extends State<ProductEditor> {
                   p.category = category.text;
                   p.stock = int.tryParse(stock.text) ?? 0;
                   p.imagePath = imagePath;
+                  p.videoPath = videoPath;
                   p.published = published;
                   p.ipaBundleId = ipaBundleId.text.trim();
                   p.ipaVersion = ipaVersion.text.trim();

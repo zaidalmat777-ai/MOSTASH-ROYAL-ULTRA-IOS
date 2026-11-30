@@ -65,3 +65,17 @@ test('IPA upload is owner-only and stores immutable metadata', async () => {
   assert.equal(downloaded.status, 200);
   assert.equal(downloaded.body.toString(), 'fake ipa content');
 });
+
+test('product media and digital codes are persisted and deduplicated', async () => {
+  const timestamp = new Date().toISOString();
+  const token = 'test-media-owner-token';
+  db.prepare('INSERT INTO users (id,google_sub,email,name,role,created_at,updated_at) VALUES (?,?,?,?,?,?,?)').run('usr_test_media_owner', 'google-test-media-owner', 'media-owner@example.test', 'Media Owner', 'owner', timestamp, timestamp);
+  db.prepare('INSERT INTO sessions (id,user_id,token_hash,expires_at,created_at) VALUES (?,?,?,?,?)').run('ses_test_media_owner', 'usr_test_media_owner', crypto.createHash('sha256').update(token).digest('hex'), new Date(Date.now() + 3600000).toISOString(), timestamp);
+  db.prepare('INSERT INTO products (id,name,description,price,stock,published,offer,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?)').run('prd_test_media', 'Media Product', 'test', 20, 2, 1, 0, timestamp, timestamp);
+  const media = await request(app).post('/api/owner/products/prd_test_media/media').set('Authorization', `Bearer ${token}`).attach('media', Buffer.from('png bytes'), 'cover.png');
+  assert.equal(media.status, 201);
+  assert.equal(media.body.media.media_type, 'image');
+  const codes = await request(app).post('/api/owner/products/prd_test_media/codes').set('Authorization', `Bearer ${token}`).send({ codes: 'CODE-A\nCODE-B\nCODE-A' });
+  assert.equal(codes.status, 201);
+  assert.equal(codes.body.available, 2);
+});

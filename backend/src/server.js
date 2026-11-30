@@ -13,8 +13,10 @@ const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const DATA_DIR = process.env.MOSTASH_DATA_DIR || path.join(ROOT, 'data');
 const RECEIPT_DIR = path.join(DATA_DIR, 'receipts');
 const ARTIFACT_DIR = path.join(DATA_DIR, 'ipa-artifacts');
+const MEDIA_DIR = path.join(DATA_DIR, 'product-media');
 fs.mkdirSync(RECEIPT_DIR, { recursive: true });
 fs.mkdirSync(ARTIFACT_DIR, { recursive: true });
+fs.mkdirSync(MEDIA_DIR, { recursive: true });
 export const db = new Database(path.join(DATA_DIR, 'mostash.sqlite'));
 db.pragma('foreign_keys = ON');
 for (const migration of fs.readdirSync(path.join(ROOT, 'migrations')).filter((name) => name.endsWith('.sql')).sort()) {
@@ -32,6 +34,14 @@ const ipaUpload = multer({
   }),
   limits: { fileSize: 250 * 1024 * 1024 },
   fileFilter: (_, file, cb) => cb(null, path.extname(file.originalname).toLowerCase() === '.ipa'),
+});
+const mediaUpload = multer({
+  storage: multer.diskStorage({
+    destination: MEDIA_DIR,
+    filename: (_, file, cb) => cb(null, `${crypto.randomUUID()}${path.extname(file.originalname).toLowerCase()}`),
+  }),
+  limits: { fileSize: 500 * 1024 * 1024 },
+  fileFilter: (_, file, cb) => cb(null, /^(image|video)\//.test(file.mimetype) || ['application/pdf', 'application/zip', 'text/plain', 'text/csv'].includes(file.mimetype)),
 });
 
 function audit(actor, action, type, entity, metadata = {}) {
@@ -51,6 +61,7 @@ function auth(req, res, next) {
 function owner(req, res, next) { if (req.user?.role !== 'owner') return res.status(403).json({ error: 'owner_only' }); next(); }
 function publicProduct(row) { return { ...row, published: Boolean(row.published), offer: Boolean(row.offer) }; }
 function artifactView(row) { return row ? { id: row.id, original_name: row.original_name, size_bytes: row.size_bytes, sha256: row.sha256, bundle_id: row.bundle_id, version: row.version, signing_status: row.signing_status, created_at: row.created_at, updated_at: row.updated_at } : null; }
+function mediaView(row) { return row ? { id: row.id, product_id: row.product_id, media_type: row.media_type, original_name: row.original_name, mime_type: row.mime_type, size_bytes: row.size_bytes, sha256: row.sha256, created_at: row.created_at } : null; }
 
 export const app = express();
 app.use(helmet());
@@ -87,6 +98,12 @@ app.get('/api/products', (req, res) => {
   res.json({ products: rows.map(publicProduct) });
 });
 app.get('/api/categories', (_, res) => res.json({ categories: db.prepare('SELECT * FROM categories WHERE published=1 ORDER BY name').all() }));
+app.get('/api/products/:id/media', (req, res) => res.json({ media: db.prepare('SELECT id,product_id,media_type,original_name,mime_type,size_bytes,sha256,created_at FROM product_media WHERE product_id=? ORDER BY created_at').all(req.params.id) }));
+app.get('/api/products/:id/media/:mediaId', (req, res) => {
+  const media = db.prepare('SELECT m.*,p.published FROM product_media m JOIN products p ON p.id=m.product_id WHERE m.id=? AND m.product_id=?').get(req.params.mediaId, req.params.id);
+  if (!media || !media.published || !fs.existsSync(media.storage_path)) return res.sendStatus(404);
+  res.type(media.mime_type).download(media.storage_path, media.original_name);
+});
 app.get('/api/products/:id/ipa', auth, (req, res) => {
   const artifact = db.prepare('SELECT a.*,p.published FROM product_artifacts a JOIN products p ON p.id=a.product_id WHERE a.product_id=?').get(req.params.id);
   if (!artifact || (!artifact.published && req.user.role !== 'owner') || !fs.existsSync(artifact.storage_path)) return res.sendStatus(404);
@@ -185,6 +202,40 @@ app.post('/api/owner/products/:id/ipa', ipaUpload.single('ipa'), (req, res) => {
     .run(artifactId, product.id, path.basename(req.file.originalname), req.file.path, req.file.mimetype || 'application/octet-stream', req.file.size, hash(bytes), String(body.bundleId || '').slice(0, 200), String(body.version || '').slice(0, 80), 'unsigned', timestamp, timestamp);
   audit(req.user, 'product.ipa.upload', 'product', product.id, { artifactId, size: req.file.size });
   res.status(201).json({ artifact: artifactView(db.prepare('SELECT * FROM product_artifacts WHERE product_id=?').get(product.id)) });
+});
+app.post('/api/owner/products/:id/media', mediaUpload.single('media'), (req, res) => {
+  const product = db.prepare('SELECT id FROM products WHERE id=?').get(req.params.id);
+  if (!product || !req.file) return res.status(400).json({ error: 'product_and_media_required' });
+  const type = req.file.mimetype.startsWith('image/') ? 'image' : req.file.mimetype.startsWith('video/') ? 'video' : 'file';
+  const bytes = fs.readFileSync(req.file.path); const timestamp = now(); const mediaId = id('med');
+  db.prepare('INSERT INTO product_media (id,product_id,media_type,original_name,storage_path,mime_type,size_bytes,sha256,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?)').run(mediaId, product.id, type, path.basename(req.file.originalname), req.file.path, req.file.mimetype || 'application/octet-stream', req.file.size, hash(bytes), timestamp, timestamp);
+  audit(req.user, 'product.media.upload', 'product', product.id, { mediaId, type, size: req.file.size });
+  res.status(201).json({ media: mediaView(db.prepare('SELECT * FROM product_media WHERE id=?').get(mediaId)) });
+});
+app.delete('/api/owner/media/:id', (req, res) => {
+  const media = db.prepare('SELECT * FROM product_media WHERE id=?').get(req.params.id);
+  if (!media) return res.sendStatus(404);
+  if (fs.existsSync(media.storage_path)) fs.rmSync(media.storage_path, { force: true });
+  db.prepare('DELETE FROM product_media WHERE id=?').run(media.id); audit(req.user, 'product.media.delete', 'product_media', media.id); res.status(204).end();
+});
+app.post('/api/owner/products/:id/codes', (req, res) => {
+  const product = db.prepare('SELECT id FROM products WHERE id=?').get(req.params.id);
+  if (!product) return res.sendStatus(404);
+  const raw = String(req.body?.codes || '').split(/[\r\n,;]+/).map((code) => code.trim()).filter(Boolean);
+  if (!raw.length || raw.length > 10000) return res.status(400).json({ error: 'codes_required_or_too_many' });
+  const insert = db.prepare('INSERT OR IGNORE INTO product_codes (id,product_id,code,created_at) VALUES (?,?,?,?)');
+  db.transaction(() => raw.forEach((code) => insert.run(id('code'), product.id, code.slice(0, 500), now())))();
+  audit(req.user, 'product.codes.import', 'product', product.id, { count: raw.length });
+  res.status(201).json({ available: db.prepare("SELECT COUNT(*) AS count FROM product_codes WHERE product_id=? AND status='available'").get(product.id).count });
+});
+app.get('/api/owner/products/:id/codes', (req, res) => res.json({ codes: db.prepare('SELECT id,code,status,order_id,redeemed_by,redeemed_at,created_at FROM product_codes WHERE product_id=? ORDER BY created_at DESC').all(req.params.id) }));
+app.delete('/api/owner/codes/:id', (req, res) => { const code = db.prepare('SELECT id,status FROM product_codes WHERE id=?').get(req.params.id); if (!code) return res.sendStatus(404); if (code.status === 'redeemed') return res.status(409).json({ error: 'redeemed_code_cannot_be_deleted' }); db.prepare('DELETE FROM product_codes WHERE id=?').run(code.id); audit(req.user, 'product.code.delete', 'product_code', code.id); res.status(204).end(); });
+app.post('/api/orders/:id/codes/redeem', auth, (req, res) => {
+  const order = req.user.role === 'owner' ? db.prepare('SELECT * FROM orders WHERE id=?').get(req.params.id) : db.prepare('SELECT * FROM orders WHERE id=? AND user_id=?').get(req.params.id, req.user.id);
+  if (!order || !['accepted', 'completed'].includes(order.status)) return res.status(409).json({ error: 'order_not_paid_or_completed' });
+  const delivered = db.transaction(() => { const items = db.prepare('SELECT product_id,quantity FROM order_items WHERE order_id=?').all(order.id); const codes = []; for (const item of items) for (let i = 0; i < item.quantity; i += 1) { const code = db.prepare("SELECT * FROM product_codes WHERE product_id=? AND status='available' ORDER BY created_at LIMIT 1").get(item.product_id); if (!code) continue; db.prepare("UPDATE product_codes SET status='redeemed',order_id=?,redeemed_by=?,redeemed_at=? WHERE id=? AND status='available'").run(order.id, order.user_id, now(), code.id); codes.push(code.code); } return codes; })();
+  if (!delivered.length) return res.status(409).json({ error: 'no_available_codes' });
+  notify(order.user_id, `تم تسليم ${delivered.length} كود للطلب ${order.id}`); audit(req.user, 'order.codes.redeem', 'order', order.id, { count: delivered.length }); res.json({ codes: delivered });
 });
 app.patch('/api/owner/ipa/:id/status', (req, res) => {
   const allowed = ['unsigned', 'ready_for_windows_signing', 'signed', 'installed', 'needs_refresh', 'expired'];
