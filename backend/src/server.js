@@ -15,7 +15,9 @@ const RECEIPT_DIR = path.join(DATA_DIR, 'receipts');
 fs.mkdirSync(RECEIPT_DIR, { recursive: true });
 const db = new Database(path.join(DATA_DIR, 'mostash.sqlite'));
 db.pragma('foreign_keys = ON');
-db.exec(fs.readFileSync(path.join(ROOT, 'migrations/001_initial.sql'), 'utf8'));
+for (const migration of fs.readdirSync(path.join(ROOT, 'migrations')).filter((name) => name.endsWith('.sql')).sort()) {
+  db.exec(fs.readFileSync(path.join(ROOT, 'migrations', migration), 'utf8'));
+}
 const now = () => new Date().toISOString();
 const id = (prefix) => `${prefix}_${crypto.randomUUID()}`;
 const hash = (value) => crypto.createHash('sha256').update(value).digest('hex');
@@ -44,6 +46,11 @@ app.use(helmet());
 app.use(cors({ origin: process.env.CORS_ORIGIN?.split(',') || false }));
 app.use(express.json({ limit: '1mb' }));
 app.get('/health', (_, res) => res.json({ ok: true, database: 'sqlite', time: now() }));
+app.get('/api/device-profile', (_, res) => {
+  const profile = path.resolve(ROOT, '..', 'MOSTASH_DEVICE_PROFILE.mobileconfig');
+  if (!fs.existsSync(profile)) return res.sendStatus(404);
+  res.type('application/x-apple-aspen-config').sendFile(profile);
+});
 
 app.post('/api/auth/google', async (req, res) => {
   if (!process.env.GOOGLE_CLIENT_ID) return res.status(503).json({ error: 'google_oauth_not_configured' });
@@ -69,6 +76,33 @@ app.get('/api/products', (req, res) => {
   res.json({ products: rows.map(publicProduct) });
 });
 app.get('/api/categories', (_, res) => res.json({ categories: db.prepare('SELECT * FROM categories WHERE published=1 ORDER BY name').all() }));
+app.get('/api/devices', auth, (req, res) => {
+  const devices = db.prepare('SELECT id,display_name,platform,profile_identifier,status,consented_at,self_reported_at,verified_at,unlinked_at,created_at,updated_at FROM customer_devices WHERE user_id=? ORDER BY created_at DESC').all(req.user.id);
+  res.json({ devices });
+});
+app.post('/api/devices', auth, (req, res) => {
+  const displayName = String(req.body?.displayName || '').trim();
+  if (!displayName || req.body?.consent !== true) return res.status(400).json({ error: 'display_name_and_explicit_consent_required' });
+  const timestamp = now();
+  const deviceId = id('dev');
+  db.prepare('INSERT INTO customer_devices (id,user_id,display_name,platform,profile_identifier,status,consented_at,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?)')
+    .run(deviceId, req.user.id, displayName.slice(0, 80), 'iOS', 'com.mostash.royal.device-profile', 'awaiting_verification', timestamp, timestamp, timestamp);
+  res.status(201).json({ device: db.prepare('SELECT id,display_name,platform,profile_identifier,status,consented_at,created_at,updated_at FROM customer_devices WHERE id=?').get(deviceId), verification: 'A regular configuration profile cannot prove installation. Status remains awaiting_verification until a supported attestation is implemented.' });
+});
+app.post('/api/devices/:id/self-report', auth, (req, res) => {
+  const device = db.prepare('SELECT * FROM customer_devices WHERE id=? AND user_id=?').get(req.params.id, req.user.id);
+  if (!device || device.status === 'unlinked') return res.sendStatus(404);
+  const timestamp = now();
+  db.prepare("UPDATE customer_devices SET status='self_reported',self_reported_at=?,updated_at=? WHERE id=?").run(timestamp, timestamp, device.id);
+  res.json({ device: db.prepare('SELECT id,display_name,platform,profile_identifier,status,consented_at,self_reported_at,verified_at,created_at,updated_at FROM customer_devices WHERE id=?').get(device.id), verified: false });
+});
+app.delete('/api/devices/:id', auth, (req, res) => {
+  const device = db.prepare('SELECT id FROM customer_devices WHERE id=? AND user_id=?').get(req.params.id, req.user.id);
+  if (!device) return res.sendStatus(404);
+  const timestamp = now();
+  db.prepare("UPDATE customer_devices SET status='unlinked',unlinked_at=?,updated_at=? WHERE id=?").run(timestamp, timestamp, device.id);
+  res.status(204).end();
+});
 
 app.post('/api/orders', auth, (req, res) => {
   const items = Array.isArray(req.body?.items) ? req.body.items : [];
@@ -120,6 +154,7 @@ app.post('/api/owner/products', (req, res) => { const b=req.body||{}; if (!b.nam
 app.patch('/api/owner/products/:id', (req, res) => { const b=req.body||{}; const existing=db.prepare('SELECT * FROM products WHERE id=?').get(req.params.id); if(!existing)return res.sendStatus(404); db.prepare('UPDATE products SET name=?,description=?,price=?,category_id=?,stock=?,published=?,offer=?,updated_at=? WHERE id=?').run(b.name??existing.name,b.description??existing.description,Number(b.price??existing.price),b.categoryId??existing.category_id,Number(b.stock??existing.stock),b.published===undefined?existing.published:(b.published?1:0),b.offer===undefined?existing.offer:(b.offer?1:0),now(),existing.id); audit(req.user,'product.update','product',existing.id); res.json({ok:true}); });
 app.delete('/api/owner/products/:id', (req,res)=>{const p=db.prepare('SELECT id FROM products WHERE id=?').get(req.params.id);if(!p)return res.sendStatus(404);db.prepare('DELETE FROM products WHERE id=?').run(p.id);audit(req.user,'product.delete','product',p.id);res.status(204).end();});
 app.get('/api/owner/users', (req,res)=>res.json({users:db.prepare('SELECT id,email,name,role,created_at FROM users ORDER BY created_at DESC').all()}));
+app.get('/api/owner/devices', (req,res)=>res.json({devices:db.prepare('SELECT d.id,d.display_name,d.platform,d.profile_identifier,d.status,d.consented_at,d.self_reported_at,d.verified_at,d.unlinked_at,d.created_at,d.updated_at,u.email,u.name FROM customer_devices d JOIN users u ON u.id=d.user_id ORDER BY d.created_at DESC').all()}));
 app.get('/api/owner/audit', (req,res)=>res.json({logs:db.prepare('SELECT a.*,u.email actor_email FROM audit_logs a JOIN users u ON u.id=a.actor_user_id ORDER BY a.created_at DESC LIMIT 500').all()}));
 app.get('/api/notifications', auth, (req,res)=>res.json({notifications:db.prepare('SELECT * FROM notifications WHERE user_id=? ORDER BY created_at DESC').all(req.user.id)}));
 

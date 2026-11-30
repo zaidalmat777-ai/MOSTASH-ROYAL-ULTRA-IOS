@@ -3,11 +3,13 @@ import 'dart:convert';
 import 'package:flutter/material.dart';
 import 'package:image_picker/image_picker.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import 'package:url_launcher/url_launcher.dart';
 
 const royalPurple = Color(0xFF9B5CFF);
 const royalBlack = Color(0xFF08070D);
 const royalCard = Color(0xFF15121F);
 const ownerPin = String.fromEnvironment('MOSTASH_OWNER_PIN');
+const deviceProfileUrl = String.fromEnvironment('MOSTASH_DEVICE_PROFILE_URL');
 
 void main() async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -109,6 +111,21 @@ class OrderRecord {
       );
 }
 
+class DeviceRegistration {
+  DeviceRegistration({required this.id, required this.name, required this.createdAt, this.status = 'بانتظار التحقق'});
+  final String id;
+  final String name;
+  final DateTime createdAt;
+  String status;
+  Map<String, dynamic> toJson() => {'id': id, 'name': name, 'createdAt': createdAt.toIso8601String(), 'status': status};
+  factory DeviceRegistration.fromJson(Map<String, dynamic> json) => DeviceRegistration(
+        id: json['id'] as String,
+        name: json['name'] as String,
+        createdAt: DateTime.parse(json['createdAt'] as String),
+        status: json['status'] as String? ?? 'بانتظار التحقق',
+      );
+}
+
 class LocalStore extends ChangeNotifier {
   late SharedPreferences _prefs;
   final products = <Product>[];
@@ -116,6 +133,7 @@ class LocalStore extends ChangeNotifier {
   final favorites = <String>{};
   final orders = <OrderRecord>[];
   final notifications = <String>[];
+  final devices = <DeviceRegistration>[];
   bool english = false;
   bool dark = true;
   bool ownerUnlocked = false;
@@ -136,6 +154,8 @@ class LocalStore extends ChangeNotifier {
     orders.addAll((_prefs.getStringList('orders') ?? []).map(
         (e) => OrderRecord.fromJson(jsonDecode(e) as Map<String, dynamic>)));
     notifications.addAll(_prefs.getStringList('notifications') ?? []);
+    devices.addAll((_prefs.getStringList('devices') ?? []).map(
+        (e) => DeviceRegistration.fromJson(jsonDecode(e) as Map<String, dynamic>)));
   }
 
   Future<void> persist() async {
@@ -149,6 +169,23 @@ class LocalStore extends ChangeNotifier {
     await _prefs.setStringList(
         'orders', orders.map((o) => jsonEncode(o.toJson())).toList());
     await _prefs.setStringList('notifications', notifications);
+    await _prefs.setStringList(
+        'devices', devices.map((d) => jsonEncode(d.toJson())).toList());
+  }
+
+  Future<void> addDevice(String name) async {
+    devices.insert(0, DeviceRegistration(
+        id: 'local-${DateTime.now().microsecondsSinceEpoch}',
+        name: name,
+        createdAt: DateTime.now()));
+    await persist();
+    notifyListeners();
+  }
+
+  Future<void> unlinkDevice(DeviceRegistration device) async {
+    device.status = 'تم إلغاء الربط';
+    await persist();
+    notifyListeners();
   }
 
   void toggleFavorite(String id) {
@@ -972,8 +1009,77 @@ class ProfilePage extends StatelessWidget {
             leading: const Icon(Icons.language),
             title: const Text('اللغة'),
             trailing: Text(store.english ? 'English' : 'العربية'),
-            onTap: () => store.saveSettings(setEnglish: !store.english))
+            onTap: () => store.saveSettings(setEnglish: !store.english)),
+        ListTile(
+            leading: const Icon(Icons.phone_iphone),
+            title: const Text('MOSTASH DEVICE PROFILE'),
+            subtitle: const Text('إعداد الجهاز وإدارة التسجيل'),
+            onTap: () => Navigator.of(context).push(MaterialPageRoute(
+                builder: (_) => DeviceProfilePage(store: store))),
       ]);
+}
+
+class DeviceProfilePage extends StatelessWidget {
+  const DeviceProfilePage({super.key, required this.store});
+  final LocalStore store;
+
+  Future<void> _openProfile(BuildContext context) async {
+    if (deviceProfileUrl.isEmpty) {
+      if (context.mounted) {
+        showDialog<void>(
+            context: context,
+            builder: (_) => const AlertDialog(
+                  title: Text('رابط الملف غير مضبوط'),
+                  content: Text('اضبط MOSTASH_DEVICE_PROFILE_URL وقت البناء لفتح ملف .mobileconfig من خادمك. لا يمكن تثبيت أصل داخل التطبيق مباشرة على iOS.'),
+                ));
+      }
+      return;
+    }
+    final uri = Uri.tryParse(deviceProfileUrl);
+    if (uri == null || !await launchUrl(uri, mode: LaunchMode.externalApplication)) {
+      if (context.mounted) ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('تعذر فتح رابط ملف التعريف')));
+    }
+  }
+
+  Future<void> _register(BuildContext context) async {
+    final controller = TextEditingController(text: 'جهازي');
+    final consented = await showDialog<bool>(
+      context: context,
+      builder: (_) => AlertDialog(
+        title: const Text('تسجيل جهاز بموافقة صريحة'),
+        content: TextField(controller: controller, decoration: const InputDecoration(labelText: 'اسم الجهاز')),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(context, false), child: const Text('إلغاء')),
+          FilledButton(onPressed: () => Navigator.pop(context, true), child: const Text('أوافق وأسجل الاسم')),
+        ],
+      ),
+    );
+    if (consented == true && controller.text.trim().isNotEmpty) await store.addDevice(controller.text.trim());
+  }
+
+  @override
+  Widget build(BuildContext context) => Scaffold(
+        appBar: AppBar(title: const Text('MOSTASH DEVICE PROFILE')),
+        body: ListView(padding: const EdgeInsets.all(20), children: [
+          const GlassCard(child: Padding(
+            padding: EdgeInsets.all(16),
+            child: Text('هذا الملف تعريفي فقط. لا يجمع UDID ولا يفعّل MDM أو VPN أو Proxy، وتنزيله لا يثبت أن التثبيت اكتمل. بعد التنزيل: افتح الإعدادات، اضغط Profile Downloaded، ثم Install.'))),
+          const SizedBox(height: 12),
+          FilledButton.icon(onPressed: () => _openProfile(context), icon: const Icon(Icons.download), label: const Text('تحميل ملف التعريف')),
+          OutlinedButton.icon(onPressed: () => _register(context), icon: const Icon(Icons.verified_user_outlined), label: const Text('تسجيل اسم الجهاز بموافقة صريحة')),
+          const SizedBox(height: 12),
+          const Text('الحالة لا تصبح «مسجلاً» بمجرد تثبيت ملف عادي؛ الحالة المتاحة هنا تنتظر تحققًا مدعومًا من خادم أو تطبيق مقترن.'),
+          const SizedBox(height: 12),
+          for (final device in store.devices)
+            Card(child: ListTile(
+              leading: const Icon(Icons.phone_iphone),
+              title: Text(device.name),
+              subtitle: Text('${device.status} • ${device.createdAt.day}/${device.createdAt.month}/${device.createdAt.year}'),
+              trailing: IconButton(icon: const Icon(Icons.link_off), tooltip: 'إلغاء الربط', onPressed: () => store.unlinkDevice(device)),
+            )),
+        ],
+      );
 }
 
 class AdminPage extends StatelessWidget {
@@ -1017,6 +1123,20 @@ class AdminPage extends StatelessWidget {
           for (final order in store.orders) _orderCard(context, order),
           const Divider(),
           for (final product in store.products) _productCard(context, product),
+          const Divider(),
+          const Text('أجهزة العملاء', style: TextStyle(fontSize: 20, fontWeight: FontWeight.bold)),
+          for (final device in store.devices)
+            ListTile(
+              leading: const Icon(Icons.phone_iphone),
+              title: Text(device.name),
+              subtitle: Text('${device.status} • ${device.createdAt.toIso8601String()}'),
+              trailing: device.status == 'تم إلغاء الربط'
+                  ? null
+                  : IconButton(
+                      tooltip: 'إلغاء الربط',
+                      icon: const Icon(Icons.link_off),
+                      onPressed: () => store.unlinkDevice(device)),
+            ),
         ],
       ),
     );

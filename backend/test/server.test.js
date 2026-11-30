@@ -33,3 +33,11 @@ test('public catalog is empty until owner publishes products', async () => {
   assert.equal(response.status, 200);
   assert.deepEqual(response.body.products, []);
 });
+
+test('device profile is downloadable without claiming device registration', async () => {
+  const response = await request(app).get('/api/device-profile');
+  assert.equal(response.status, 200);
+  assert.match(response.headers['content-type'], /application\/x-apple-aspen-config/);
+  assert.match(response.text, /MOSTASH DEVICE PROFILE/);
+  assert.match(response.text, /PayloadContent/);
+});

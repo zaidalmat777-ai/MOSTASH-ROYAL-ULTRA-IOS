@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>PayloadContent</key>
+  <array/>
+  <key>PayloadDisplayName</key>
+  <string>MOSTASH DEVICE PROFILE</string>
+  <key>PayloadDescription</key>
+  <string>ملف تعريف تعريفي غير تدخلي لمتجر MOSTASH ROYAL. لا يجمع UDID ولا يفعّل MDM أو VPN أو Proxy.</string>
+  <key>PayloadIdentifier</key>
+  <string>com.mostash.royal.device-profile</string>
+  <key>PayloadOrganization</key>
+  <string>MOSTASH ROYAL</string>
+  <key>PayloadRemovalDisallowed</key>
+  <false/>
+  <key>PayloadType</key>
+  <string>Configuration</string>
+  <key>PayloadUUID</key>
+  <string>7D4E6D5A-1F91-4C69-8C71-7C8E2A7E5E16</string>
+  <key>PayloadVersion</key>
+  <integer>1</integer>
+</dict>
+</plist>
