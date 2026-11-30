@@ -1071,6 +1071,8 @@ class SignerPage extends StatelessWidget {
         const SizedBox(height: 12),
         FilledButton.icon(onPressed: () => _openGuide(context), icon: const Icon(Icons.open_in_new), label: const Text('فتح دليل Windows وiPASide')),
         const SizedBox(height: 16),
+        const GlassCard(child: Padding(padding: EdgeInsets.all(14), child: Text('مهم: زر التنزيل يسلّم ملف IPA فقط. لا يوجد تثبيت مباشر من المتجر ولا تجاوز لتوقيع Apple. بعد التنزيل انقل الملف إلى iPASide على Windows لإجراء التوقيع المحلي وفق حسابك وجهازك.'))),
+        const SizedBox(height: 16),
         Text('تطبيقات المتجر', style: Theme.of(context).textTheme.titleLarge),
         if (apps.isEmpty) const Padding(padding: EdgeInsets.only(top: 12), child: Text('لا توجد تطبيقات منشورة مرتبطة بملف IPA بعد. يرفع المالك IPA من Backend ثم يظهر هنا بعد مزامنة الكتالوج.')),
         for (final product in apps) Card(child: ListTile(
