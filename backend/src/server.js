@@ -12,8 +12,10 @@ import { fileURLToPath } from 'node:url';
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const DATA_DIR = process.env.MOSTASH_DATA_DIR || path.join(ROOT, 'data');
 const RECEIPT_DIR = path.join(DATA_DIR, 'receipts');
+const ARTIFACT_DIR = path.join(DATA_DIR, 'ipa-artifacts');
 fs.mkdirSync(RECEIPT_DIR, { recursive: true });
-const db = new Database(path.join(DATA_DIR, 'mostash.sqlite'));
+fs.mkdirSync(ARTIFACT_DIR, { recursive: true });
+export const db = new Database(path.join(DATA_DIR, 'mostash.sqlite'));
 db.pragma('foreign_keys = ON');
 for (const migration of fs.readdirSync(path.join(ROOT, 'migrations')).filter((name) => name.endsWith('.sql')).sort()) {
   db.exec(fs.readFileSync(path.join(ROOT, 'migrations', migration), 'utf8'));
@@ -23,6 +25,14 @@ const id = (prefix) => `${prefix}_${crypto.randomUUID()}`;
 const hash = (value) => crypto.createHash('sha256').update(value).digest('hex');
 const google = new OAuth2Client(process.env.GOOGLE_CLIENT_ID);
 const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 5 * 1024 * 1024 }, fileFilter: (_, file, cb) => cb(null, ['image/png', 'image/jpeg', 'application/pdf'].includes(file.mimetype)) });
+const ipaUpload = multer({
+  storage: multer.diskStorage({
+    destination: ARTIFACT_DIR,
+    filename: (_, file, cb) => cb(null, `${crypto.randomUUID()}.ipa`),
+  }),
+  limits: { fileSize: 250 * 1024 * 1024 },
+  fileFilter: (_, file, cb) => cb(null, path.extname(file.originalname).toLowerCase() === '.ipa'),
+});
 
 function audit(actor, action, type, entity, metadata = {}) {
   db.prepare('INSERT INTO audit_logs (actor_user_id,action,entity_type,entity_id,metadata_json,created_at) VALUES (?,?,?,?,?,?)')
@@ -40,6 +50,7 @@ function auth(req, res, next) {
 }
 function owner(req, res, next) { if (req.user?.role !== 'owner') return res.status(403).json({ error: 'owner_only' }); next(); }
 function publicProduct(row) { return { ...row, published: Boolean(row.published), offer: Boolean(row.offer) }; }
+function artifactView(row) { return row ? { id: row.id, original_name: row.original_name, size_bytes: row.size_bytes, sha256: row.sha256, bundle_id: row.bundle_id, version: row.version, signing_status: row.signing_status, created_at: row.created_at, updated_at: row.updated_at } : null; }
 
 export const app = express();
 app.use(helmet());
@@ -72,10 +83,20 @@ app.post('/api/auth/google', async (req, res) => {
 app.post('/api/auth/logout', auth, (req, res) => { const raw = req.get('authorization').replace(/^Bearer\s+/i, ''); db.prepare('DELETE FROM sessions WHERE token_hash=?').run(hash(raw)); res.status(204).end(); });
 app.get('/api/me', auth, (req, res) => res.json({ user: req.user }));
 app.get('/api/products', (req, res) => {
-  const rows = db.prepare(`SELECT p.*, c.name category FROM products p LEFT JOIN categories c ON c.id=p.category_id WHERE p.published=1 AND (c.published IS NULL OR c.published=1) ORDER BY p.created_at DESC`).all();
+  const rows = db.prepare(`SELECT p.*, c.name category, a.id ipa_artifact_id, a.signing_status ipa_signing_status, a.bundle_id ipa_bundle_id, a.version ipa_version FROM products p LEFT JOIN categories c ON c.id=p.category_id LEFT JOIN product_artifacts a ON a.product_id=p.id WHERE p.published=1 AND (c.published IS NULL OR c.published=1) ORDER BY p.created_at DESC`).all();
   res.json({ products: rows.map(publicProduct) });
 });
 app.get('/api/categories', (_, res) => res.json({ categories: db.prepare('SELECT * FROM categories WHERE published=1 ORDER BY name').all() }));
+app.get('/api/products/:id/ipa', auth, (req, res) => {
+  const artifact = db.prepare('SELECT a.*,p.published FROM product_artifacts a JOIN products p ON p.id=a.product_id WHERE a.product_id=?').get(req.params.id);
+  if (!artifact || (!artifact.published && req.user.role !== 'owner') || !fs.existsSync(artifact.storage_path)) return res.sendStatus(404);
+  res.type('application/octet-stream').download(artifact.storage_path, artifact.original_name);
+});
+app.get('/api/products/:id/ipa/meta', auth, (req, res) => {
+  const artifact = db.prepare('SELECT a.*,p.published FROM product_artifacts a JOIN products p ON p.id=a.product_id WHERE a.product_id=?').get(req.params.id);
+  if (!artifact || (!artifact.published && req.user.role !== 'owner')) return res.sendStatus(404);
+  res.json({ artifact: artifactView(artifact) });
+});
 app.get('/api/devices', auth, (req, res) => {
   const devices = db.prepare('SELECT id,display_name,platform,profile_identifier,status,consented_at,self_reported_at,verified_at,unlinked_at,created_at,updated_at FROM customer_devices WHERE user_id=? ORDER BY created_at DESC').all(req.user.id);
   res.json({ devices });
@@ -153,6 +174,28 @@ app.get('/api/owner/receipts/:orderId', (req, res) => { const receipt = db.prepa
 app.post('/api/owner/products', (req, res) => { const b=req.body||{}; if (!b.name || !Number.isFinite(Number(b.price))) return res.status(400).json({error:'name_and_price_required'}); const productId=id('prd'); db.prepare('INSERT INTO products (id,name,description,price,category_id,stock,published,offer,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?)').run(productId,b.name,b.description||'',Number(b.price),b.categoryId||null,Number(b.stock||0),b.published?1:0,b.offer?1:0,now(),now()); audit(req.user,'product.create','product',productId); res.status(201).json({ product: db.prepare('SELECT * FROM products WHERE id=?').get(productId) }); });
 app.patch('/api/owner/products/:id', (req, res) => { const b=req.body||{}; const existing=db.prepare('SELECT * FROM products WHERE id=?').get(req.params.id); if(!existing)return res.sendStatus(404); db.prepare('UPDATE products SET name=?,description=?,price=?,category_id=?,stock=?,published=?,offer=?,updated_at=? WHERE id=?').run(b.name??existing.name,b.description??existing.description,Number(b.price??existing.price),b.categoryId??existing.category_id,Number(b.stock??existing.stock),b.published===undefined?existing.published:(b.published?1:0),b.offer===undefined?existing.offer:(b.offer?1:0),now(),existing.id); audit(req.user,'product.update','product',existing.id); res.json({ok:true}); });
 app.delete('/api/owner/products/:id', (req,res)=>{const p=db.prepare('SELECT id FROM products WHERE id=?').get(req.params.id);if(!p)return res.sendStatus(404);db.prepare('DELETE FROM products WHERE id=?').run(p.id);audit(req.user,'product.delete','product',p.id);res.status(204).end();});
+app.post('/api/owner/products/:id/ipa', ipaUpload.single('ipa'), (req, res) => {
+  const product = db.prepare('SELECT id FROM products WHERE id=?').get(req.params.id);
+  if (!product || !req.file) return res.status(400).json({ error: 'product_and_ipa_required' });
+  const timestamp = now();
+  const bytes = fs.readFileSync(req.file.path);
+  const artifactId = id('ipa');
+  const body = req.body || {};
+  db.prepare('INSERT OR REPLACE INTO product_artifacts (id,product_id,original_name,storage_path,media_type,size_bytes,sha256,bundle_id,version,signing_status,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)')
+    .run(artifactId, product.id, path.basename(req.file.originalname), req.file.path, req.file.mimetype || 'application/octet-stream', req.file.size, hash(bytes), String(body.bundleId || '').slice(0, 200), String(body.version || '').slice(0, 80), 'unsigned', timestamp, timestamp);
+  audit(req.user, 'product.ipa.upload', 'product', product.id, { artifactId, size: req.file.size });
+  res.status(201).json({ artifact: artifactView(db.prepare('SELECT * FROM product_artifacts WHERE product_id=?').get(product.id)) });
+});
+app.patch('/api/owner/ipa/:id/status', (req, res) => {
+  const allowed = ['unsigned', 'ready_for_windows_signing', 'signed', 'installed', 'needs_refresh', 'expired'];
+  const status = String(req.body?.status || '');
+  if (!allowed.includes(status)) return res.status(400).json({ error: 'invalid_ipa_status' });
+  const artifact = db.prepare('SELECT * FROM product_artifacts WHERE id=?').get(req.params.id);
+  if (!artifact) return res.sendStatus(404);
+  db.prepare('UPDATE product_artifacts SET signing_status=?,updated_at=? WHERE id=?').run(status, now(), artifact.id);
+  audit(req.user, 'product.ipa.status', 'product_artifact', artifact.id, { status });
+  res.json({ artifact: artifactView(db.prepare('SELECT * FROM product_artifacts WHERE id=?').get(artifact.id)) });
+});
 app.get('/api/owner/users', (req,res)=>res.json({users:db.prepare('SELECT id,email,name,role,created_at FROM users ORDER BY created_at DESC').all()}));
 app.get('/api/owner/devices', (req,res)=>res.json({devices:db.prepare('SELECT d.id,d.display_name,d.platform,d.profile_identifier,d.status,d.consented_at,d.self_reported_at,d.verified_at,d.unlinked_at,d.created_at,d.updated_at,u.email,u.name FROM customer_devices d JOIN users u ON u.id=d.user_id ORDER BY d.created_at DESC').all()}));
 app.get('/api/owner/audit', (req,res)=>res.json({logs:db.prepare('SELECT a.*,u.email actor_email FROM audit_logs a JOIN users u ON u.id=a.actor_user_id ORDER BY a.created_at DESC LIMIT 500').all()}));

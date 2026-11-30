@@ -10,6 +10,7 @@ const royalBlack = Color(0xFF08070D);
 const royalCard = Color(0xFF15121F);
 const ownerPin = String.fromEnvironment('MOSTASH_OWNER_PIN');
 const deviceProfileUrl = String.fromEnvironment('MOSTASH_DEVICE_PROFILE_URL');
+const signerGuideUrl = String.fromEnvironment('MOSTASH_SIGNER_GUIDE_URL');
 
 void main() async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -26,9 +27,13 @@ class Product {
     required this.price,
     required this.category,
     this.imagePath = '',
-    this.stock = 0,
-    this.offer = false,
-    this.published = true,
+      this.stock = 0,
+      this.offer = false,
+      this.published = true,
+      this.ipaBundleId = '',
+      this.ipaVersion = '',
+      this.ipaStatus = 'غير موقع',
+      this.ipaDownloadUrl = '',
   });
   String id;
   String name;
@@ -39,6 +44,10 @@ class Product {
   int stock;
   bool offer;
   bool published;
+  String ipaBundleId;
+  String ipaVersion;
+  String ipaStatus;
+  String ipaDownloadUrl;
 
   Map<String, dynamic> toJson() => {
         'id': id,
@@ -50,6 +59,10 @@ class Product {
         'stock': stock,
         'offer': offer,
         'published': published,
+        'ipaBundleId': ipaBundleId,
+        'ipaVersion': ipaVersion,
+        'ipaStatus': ipaStatus,
+        'ipaDownloadUrl': ipaDownloadUrl,
       };
 
   factory Product.fromJson(Map<String, dynamic> json) => Product(
@@ -62,6 +75,10 @@ class Product {
         stock: json['stock'] as int? ?? 0,
         offer: json['offer'] as bool? ?? false,
         published: json['published'] as bool? ?? true,
+        ipaBundleId: json['ipaBundleId'] as String? ?? '',
+        ipaVersion: json['ipaVersion'] as String? ?? '',
+        ipaStatus: json['ipaStatus'] as String? ?? 'غير موقع',
+        ipaDownloadUrl: json['ipaDownloadUrl'] as String? ?? '',
       );
 }
 
@@ -1016,7 +1033,56 @@ class ProfilePage extends StatelessWidget {
             subtitle: const Text('إعداد الجهاز وإدارة التسجيل'),
             onTap: () => Navigator.of(context).push(MaterialPageRoute(
                 builder: (_) => DeviceProfilePage(store: store)))),
+        ListTile(
+            leading: const Icon(Icons.security, color: royalPurple),
+            title: const Text('MOSTASH SIGNER'),
+            subtitle: const Text('توقيع وتثبيت IPA عبر iPASide على Windows'),
+            onTap: () => Navigator.of(context).push(MaterialPageRoute(
+                builder: (_) => SignerPage(store: store)))),
       ]);
+}
+
+class SignerPage extends StatelessWidget {
+  const SignerPage({super.key, required this.store});
+  final LocalStore store;
+
+  Future<void> _openGuide(BuildContext context) async {
+    if (signerGuideUrl.isEmpty) {
+      if (context.mounted) showDialog<void>(
+          context: context,
+          builder: (_) => const AlertDialog(
+              title: Text('إعداد MOSTASH SIGNER'),
+              content: Text('اضبط MOSTASH_SIGNER_GUIDE_URL وقت البناء لرابط دليل Windows/iPASide. التوقيع لا يتم داخل خادم MOSTASH ولا من صفحة iPhone.')));
+      return;
+    }
+    final uri = Uri.tryParse(signerGuideUrl);
+    if (uri == null || !await launchUrl(uri, mode: LaunchMode.externalApplication)) {
+      if (context.mounted) ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('تعذر فتح دليل MOSTASH SIGNER')));
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final apps = store.publishedProducts.where((p) => p.category.contains('تطبيق') || p.category.toLowerCase().contains('app')).toList();
+    return Scaffold(
+      appBar: AppBar(title: const Text('MOSTASH SIGNER')),
+      body: ListView(padding: const EdgeInsets.all(20), children: [
+        const GlassCard(child: Padding(padding: EdgeInsets.all(16), child: Text('التوقيع والتثبيت يتمان محليًا على Windows عبر iPASide بعد تنزيل IPA وتوصيل iPhone موثوق. لا تُرسل Apple ID أو رموز التحقق إلى MOSTASH. الصلاحية المجانية المعتادة 7 أيام وبحد أقصى 3 تطبيقات مستقلة، وLiveContainer للتطبيقات المتوافقة فقط.'))),
+        const SizedBox(height: 12),
+        FilledButton.icon(onPressed: () => _openGuide(context), icon: const Icon(Icons.open_in_new), label: const Text('فتح دليل Windows وiPASide')),
+        const SizedBox(height: 16),
+        Text('تطبيقات المتجر', style: Theme.of(context).textTheme.titleLarge),
+        if (apps.isEmpty) const Padding(padding: EdgeInsets.only(top: 12), child: Text('لا توجد تطبيقات منشورة مرتبطة بملف IPA بعد. يرفع المالك IPA من Backend ثم يظهر هنا بعد مزامنة الكتالوج.')),
+        for (final product in apps) Card(child: ListTile(
+          leading: const Icon(Icons.apps, color: royalPurple),
+          title: Text(product.name),
+          subtitle: Text('${product.ipaStatus}${product.ipaVersion.isEmpty ? '' : ' • v${product.ipaVersion}'}${product.ipaBundleId.isEmpty ? '' : '\n${product.ipaBundleId}'}'),
+          isThreeLine: product.ipaBundleId.isNotEmpty,
+          trailing: product.ipaDownloadUrl.isEmpty ? const Icon(Icons.cloud_off) : IconButton(icon: const Icon(Icons.download), onPressed: () async { final uri = Uri.tryParse(product.ipaDownloadUrl); if (uri != null) await launchUrl(uri, mode: LaunchMode.externalApplication); }),
+        )),
+      ]),
+    );
+  }
 }
 
 class DeviceProfilePage extends StatelessWidget {
@@ -1211,6 +1277,10 @@ class _ProductEditorState extends State<ProductEditor> {
       TextEditingController(text: widget.product?.category ?? 'رقمي');
   late final stock =
       TextEditingController(text: widget.product?.stock.toString() ?? '0');
+  late final ipaBundleId = TextEditingController(text: widget.product?.ipaBundleId ?? '');
+  late final ipaVersion = TextEditingController(text: widget.product?.ipaVersion ?? '');
+  late final ipaDownloadUrl = TextEditingController(text: widget.product?.ipaDownloadUrl ?? '');
+  late String ipaStatus = widget.product?.ipaStatus ?? 'غير موقع';
   late String imagePath = widget.product?.imagePath ?? '';
   late bool published = widget.product?.published ?? true;
   @override
@@ -1235,6 +1305,18 @@ class _ProductEditorState extends State<ProductEditor> {
                 controller: stock,
                 keyboardType: TextInputType.number,
                 decoration: const InputDecoration(labelText: 'المخزون')),
+            const Divider(),
+            const Align(alignment: Alignment.centerRight, child: Text('بيانات MOSTASH SIGNER')),
+            TextField(controller: ipaBundleId, decoration: const InputDecoration(labelText: 'Bundle ID للتطبيق')),
+            TextField(controller: ipaVersion, decoration: const InputDecoration(labelText: 'إصدار IPA')),
+            TextField(controller: ipaDownloadUrl, decoration: const InputDecoration(labelText: 'رابط تنزيل IPA المصادق عليه')),
+            DropdownButtonFormField<String>(value: ipaStatus, decoration: const InputDecoration(labelText: 'حالة التطبيق'), items: const [
+              DropdownMenuItem(value: 'غير موقع', child: Text('غير موقع')),
+              DropdownMenuItem(value: 'جاهز للتثبيت', child: Text('جاهز للتثبيت')),
+              DropdownMenuItem(value: 'مثبت', child: Text('مثبت')),
+              DropdownMenuItem(value: 'يحتاج تجديد', child: Text('يحتاج تجديد')),
+              DropdownMenuItem(value: 'منتهي', child: Text('منتهي')),
+            ], onChanged: (value) => setState(() => ipaStatus = value ?? 'غير موقع')),
             SwitchListTile(
                 contentPadding: EdgeInsets.zero,
                 title: const Text('نشر المنتج للعملاء'),
@@ -1271,6 +1353,10 @@ class _ProductEditorState extends State<ProductEditor> {
                   p.stock = int.tryParse(stock.text) ?? 0;
                   p.imagePath = imagePath;
                   p.published = published;
+                  p.ipaBundleId = ipaBundleId.text.trim();
+                  p.ipaVersion = ipaVersion.text.trim();
+                  p.ipaDownloadUrl = ipaDownloadUrl.text.trim();
+                  p.ipaStatus = ipaStatus;
                   if (old == null) widget.store.products.add(p);
                   widget.store.persist();
                   widget.store.notifyListeners();
