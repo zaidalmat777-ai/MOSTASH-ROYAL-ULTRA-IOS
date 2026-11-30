@@ -7,6 +7,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 const royalPurple = Color(0xFF9B5CFF);
 const royalBlack = Color(0xFF08070D);
 const royalCard = Color(0xFF15121F);
+const ownerPin = String.fromEnvironment('MOSTASH_OWNER_PIN');
 
 void main() async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -25,6 +26,7 @@ class Product {
     this.imagePath = '',
     this.stock = 0,
     this.offer = false,
+    this.published = true,
   });
   String id;
   String name;
@@ -34,6 +36,7 @@ class Product {
   String imagePath;
   int stock;
   bool offer;
+  bool published;
 
   Map<String, dynamic> toJson() => {
         'id': id,
@@ -44,6 +47,7 @@ class Product {
         'imagePath': imagePath,
         'stock': stock,
         'offer': offer,
+        'published': published,
       };
 
   factory Product.fromJson(Map<String, dynamic> json) => Product(
@@ -55,6 +59,7 @@ class Product {
         imagePath: json['imagePath'] as String? ?? '',
         stock: json['stock'] as int? ?? 0,
         offer: json['offer'] as bool? ?? false,
+        published: json['published'] as bool? ?? true,
       );
 }
 
@@ -63,17 +68,32 @@ class OrderRecord {
       {required this.id,
       required this.items,
       required this.total,
-      required this.createdAt});
+      required this.createdAt,
+      this.status = 'بانتظار الدفع',
+      this.paymentMethod = 'غير محدد',
+      this.customerId = 'local-customer',
+      this.rejectionReason = '',
+      this.receiptPath = ''});
   final String id;
   final List<Map<String, dynamic>> items;
   final double total;
   final DateTime createdAt;
+  String status;
+  final String paymentMethod;
+  final String customerId;
+  String rejectionReason;
+  final String receiptPath;
 
   Map<String, dynamic> toJson() => {
         'id': id,
         'items': items,
         'total': total,
-        'createdAt': createdAt.toIso8601String()
+        'createdAt': createdAt.toIso8601String(),
+        'status': status,
+        'paymentMethod': paymentMethod,
+        'customerId': customerId,
+        'rejectionReason': rejectionReason,
+        'receiptPath': receiptPath,
       };
   factory OrderRecord.fromJson(Map<String, dynamic> json) => OrderRecord(
         id: json['id'] as String,
@@ -81,6 +101,11 @@ class OrderRecord {
             .map((e) => Map<String, dynamic>.from(e as Map))),
         total: (json['total'] as num).toDouble(),
         createdAt: DateTime.parse(json['createdAt'] as String),
+        status: json['status'] as String? ?? 'بانتظار الدفع',
+        paymentMethod: json['paymentMethod'] as String? ?? 'غير محدد',
+        customerId: json['customerId'] as String? ?? 'local-customer',
+        rejectionReason: json['rejectionReason'] as String? ?? '',
+        receiptPath: json['receiptPath'] as String? ?? '',
       );
 }
 
@@ -90,8 +115,10 @@ class LocalStore extends ChangeNotifier {
   final cart = <String, int>{};
   final favorites = <String>{};
   final orders = <OrderRecord>[];
+  final notifications = <String>[];
   bool english = false;
   bool dark = true;
+  bool ownerUnlocked = false;
 
   Future<void> load() async {
     _prefs = await SharedPreferences.getInstance();
@@ -101,33 +128,6 @@ class LocalStore extends ChangeNotifier {
       ..clear()
       ..addAll((_prefs.getStringList('products') ?? [])
           .map((e) => Product.fromJson(jsonDecode(e) as Map<String, dynamic>)));
-    if (products.isEmpty) {
-      products.addAll([
-        Product(
-            id: 'p1',
-            name: 'حزمة التصميم الملكي',
-            description: 'ملفات تصميم رقمية عالية الجودة لهوية متجرك.',
-            price: 49.0,
-            category: 'رقمي',
-            stock: 20,
-            offer: true),
-        Product(
-            id: 'p2',
-            name: 'قالب متجر احترافي',
-            description: 'قالب جاهز قابل للتعديل والاستخدام التجاري.',
-            price: 89.0,
-            category: 'قوالب',
-            stock: 8),
-        Product(
-            id: 'p3',
-            name: 'حزمة أيقونات MØSTAĦ',
-            description: 'مجموعة أيقونات بصيغة PNG وSVG.',
-            price: 29.0,
-            category: 'تصميم',
-            stock: 50),
-      ]);
-      await persist();
-    }
     cart.addAll({
       for (final key in _prefs.getStringList('cartKeys') ?? [])
         key: _prefs.getInt('cart_$key') ?? 0
@@ -135,6 +135,7 @@ class LocalStore extends ChangeNotifier {
     favorites.addAll(_prefs.getStringList('favorites') ?? []);
     orders.addAll((_prefs.getStringList('orders') ?? []).map(
         (e) => OrderRecord.fromJson(jsonDecode(e) as Map<String, dynamic>)));
+    notifications.addAll(_prefs.getStringList('notifications') ?? []);
   }
 
   Future<void> persist() async {
@@ -147,6 +148,7 @@ class LocalStore extends ChangeNotifier {
     await _prefs.setStringList('favorites', favorites.toList());
     await _prefs.setStringList(
         'orders', orders.map((o) => jsonEncode(o.toJson())).toList());
+    await _prefs.setStringList('notifications', notifications);
   }
 
   void toggleFavorite(String id) {
@@ -155,17 +157,26 @@ class LocalStore extends ChangeNotifier {
     notifyListeners();
   }
 
-  void addToCart(Product product) {
-    cart[product.id] = (cart[product.id] ?? 0) + 1;
+  bool addToCart(Product product) {
+    if (!product.published || product.stock <= 0) return false;
+    final current = cart[product.id] ?? 0;
+    if (current >= product.stock) return false;
+    cart[product.id] = current + 1;
     persist();
     notifyListeners();
+    return true;
   }
 
   void setQuantity(String id, int quantity) {
+    final product = products.where((p) => p.id == id).firstOrNull;
     if (quantity <= 0) {
       cart.remove(id);
     } else {
-      cart[id] = quantity;
+      if (product == null || !product.published || product.stock <= 0) {
+        cart.remove(id);
+      } else {
+        cart[id] = quantity.clamp(1, product.stock).toInt();
+      }
     }
     persist();
     notifyListeners();
@@ -176,11 +187,51 @@ class LocalStore extends ChangeNotifier {
         return sum + (product?.price ?? 0) * e.value;
       });
 
+  List<Product> get publishedProducts =>
+      products.where((product) => product.published).toList();
+
+  List<String> get categories => publishedProducts
+      .map((product) => product.category.trim())
+      .where((category) => category.isNotEmpty)
+      .toSet()
+      .toList();
+
+  int get cartCount => cart.values.fold(0, (sum, value) => sum + value);
+
+  double get revenue => orders
+      .where((order) => order.status == 'مكتمل')
+      .fold(0, (sum, order) => sum + order.total);
+
+  void addNotification(String message) {
+    notifications.insert(0, message);
+    persist();
+    notifyListeners();
+  }
+
+  Future<void> updateOrderStatus(OrderRecord order, String status,
+      {String reason = ''}) async {
+    order.status = status;
+    order.rejectionReason = reason;
+    addNotification('تحديث الطلب ${order.id}: $status');
+    await persist();
+  }
+
   Future<void> checkout() async {
     if (cart.isEmpty) return;
-    final items = cart.entries.map((e) {
+    final entries = cart.entries.toList();
+    if (entries.any((e) {
+      final p = products.where((p) => p.id == e.key).firstOrNull;
+      return p == null || !p.published || e.value > p.stock;
+    })) return;
+    final items = entries.map((e) {
       final p = products.firstWhere((p) => p.id == e.key);
-      return {'name': p.name, 'quantity': e.value, 'price': p.price};
+      return {
+        'productId': p.id,
+        'name': p.name,
+        'description': p.description,
+        'quantity': e.value,
+        'price': p.price
+      };
     }).toList();
     orders.insert(
         0,
@@ -188,8 +239,15 @@ class LocalStore extends ChangeNotifier {
             id: 'M-${DateTime.now().millisecondsSinceEpoch}',
             items: items,
             total: total,
-            createdAt: DateTime.now()));
+            createdAt: DateTime.now(),
+            status: 'بانتظار الدفع',
+            paymentMethod: 'تحويل يدوي'));
+    for (final entry in entries) {
+      final product = products.firstWhere((p) => p.id == entry.key);
+      product.stock -= entry.value;
+    }
     cart.clear();
+    addNotification('تم إنشاء الطلب بانتظار مراجعة الدفع');
     await persist();
     notifyListeners();
   }
@@ -326,10 +384,15 @@ class _RoyalBottomBar extends StatelessWidget {
 
 class ShellHeader extends StatelessWidget {
   const ShellHeader(
-      {super.key, required this.title, this.action, this.showBrand = false});
+      {super.key,
+      required this.title,
+      this.action,
+      this.showBrand = false,
+      this.onBrandLongPress});
   final String title;
   final Widget? action;
   final bool showBrand;
+  final VoidCallback? onBrandLongPress;
   @override
   Widget build(BuildContext context) => Padding(
       padding: const EdgeInsets.fromLTRB(20, 18, 20, 12),
@@ -339,12 +402,14 @@ class ShellHeader extends StatelessWidget {
                 ? Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                        const Text('MØSTAĦ',
-                            style: TextStyle(
-                                fontSize: 26,
-                                fontWeight: FontWeight.w900,
-                                letterSpacing: 2,
-                                color: Colors.white)),
+                        GestureDetector(
+                            onLongPress: onBrandLongPress,
+                            child: const Text('MØSTAĦ',
+                                style: TextStyle(
+                                    fontSize: 26,
+                                    fontWeight: FontWeight.w900,
+                                    letterSpacing: 2,
+                                    color: Colors.white))),
                         Text('ROYAL ULTRA STORE',
                             style: TextStyle(
                                 fontSize: 9,
@@ -374,6 +439,7 @@ class ShellHeader extends StatelessWidget {
 class HomePage extends StatelessWidget {
   const HomePage({super.key, required this.store});
   final LocalStore store;
+
   @override
   Widget build(BuildContext context) {
     final categories = [
@@ -386,60 +452,129 @@ class HomePage extends StatelessWidget {
       (Icons.auto_awesome_rounded, 'رقمية'),
       (Icons.local_offer_rounded, 'عروض')
     ];
-    final featured = store.products.take(4).toList();
-    return ListView(padding: const EdgeInsets.only(bottom: 24), children: [
-      ShellHeader(
+    final featured = store.publishedProducts.take(4).toList();
+    return ListView(
+      padding: const EdgeInsets.only(bottom: 24),
+      children: [
+        ShellHeader(
           title: '',
           showBrand: true,
+          onBrandLongPress: () => _openOwnerGate(context),
           action: IconButton(
-              onPressed: () => store.saveSettings(setEnglish: !store.english),
-              icon: const Icon(Icons.language))),
-      Padding(
+            onPressed: () => store.saveSettings(setEnglish: !store.english),
+            icon: const Icon(Icons.language),
+          ),
+        ),
+        Padding(
           padding: const EdgeInsets.symmetric(horizontal: 20),
           child: _RoyalHero(
-              onTap: () => Navigator.push(
-                  context,
-                  MaterialPageRoute(
-                      builder: (_) => ProductsPage(store: store))))),
-      const SizedBox(height: 24),
-      _SectionTitle(
+            onTap: () => Navigator.push(
+              context,
+              MaterialPageRoute(builder: (_) => ProductsPage(store: store)),
+            ),
+          ),
+        ),
+        const SizedBox(height: 24),
+        const _SectionTitle(
           title: 'التصنيفات',
-          action: const Text('عرض الكل',
-              style: TextStyle(color: royalPurple, fontSize: 12))),
-      Padding(
+          action: Text('عرض الكل',
+              style: TextStyle(color: royalPurple, fontSize: 12)),
+        ),
+        Padding(
           padding: const EdgeInsets.symmetric(horizontal: 20),
-          child: GridView.builder(
-              shrinkWrap: true,
-              physics: const NeverScrollableScrollPhysics(),
-              itemCount: categories.length,
-              gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
-                  crossAxisCount: 4,
-                  crossAxisSpacing: 9,
-                  mainAxisSpacing: 9,
-                  childAspectRatio: .88),
-              itemBuilder: (_, i) => _CategoryTile(
-                  icon: categories[i].$1, label: categories[i].$2))),
-      const SizedBox(height: 26),
-      _SectionTitle(
+          child: GridView.count(
+            shrinkWrap: true,
+            physics: const NeverScrollableScrollPhysics(),
+            crossAxisCount: 4,
+            crossAxisSpacing: 9,
+            mainAxisSpacing: 9,
+            childAspectRatio: .88,
+            children: [
+              for (final category in categories)
+                _CategoryTile(
+                  icon: category.$1,
+                  label: category.$2,
+                  onTap: () => _openCategory(context, category.$2),
+                ),
+            ],
+          ),
+        ),
+        const SizedBox(height: 26),
+        _SectionTitle(
           title: 'منتجات مميزة',
           action: InkWell(
-              onTap: () {},
-              child: const Text('عرض الكل',
-                  style: TextStyle(color: royalPurple, fontSize: 12)))),
-      Padding(
+            onTap: () => Navigator.push(
+              context,
+              MaterialPageRoute(builder: (_) => ProductsPage(store: store)),
+            ),
+            child: const Text('عرض الكل',
+                style: TextStyle(color: royalPurple, fontSize: 12)),
+          ),
+        ),
+        Padding(
           padding: const EdgeInsets.symmetric(horizontal: 20),
-          child: GridView.builder(
-              shrinkWrap: true,
-              physics: const NeverScrollableScrollPhysics(),
-              itemCount: featured.length,
-              gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
-                  crossAxisCount: 2,
-                  crossAxisSpacing: 12,
-                  mainAxisSpacing: 12,
-                  childAspectRatio: .64),
-              itemBuilder: (_, i) =>
-                  ProductCard(product: featured[i], store: store))),
-    ]);
+          child: GridView.count(
+            shrinkWrap: true,
+            physics: const NeverScrollableScrollPhysics(),
+            crossAxisCount: 2,
+            crossAxisSpacing: 12,
+            mainAxisSpacing: 12,
+            childAspectRatio: .64,
+            children: [
+              for (final product in featured)
+                ProductCard(product: product, store: store),
+            ],
+          ),
+        ),
+      ],
+    );
+  }
+
+  void _openCategory(BuildContext context, String category) {
+    Navigator.push(
+      context,
+      MaterialPageRoute(
+        builder: (_) => ProductsPage(
+          store: store,
+          category: category == 'الكل' ? null : category,
+        ),
+      ),
+    );
+  }
+
+  Future<void> _openOwnerGate(BuildContext context) async {
+    if (ownerPin.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('لوحة المالك غير مفعلة لهذا البناء')));
+      return;
+    }
+    final controller = TextEditingController();
+    final granted = await showDialog<bool>(
+        context: context,
+        builder: (dialogContext) => AlertDialog(
+              title: const Text('دخول المالك'),
+              content: TextField(
+                  controller: controller,
+                  obscureText: true,
+                  autofocus: true,
+                  decoration: const InputDecoration(labelText: 'رمز المالك')),
+              actions: [
+                TextButton(
+                    onPressed: () => Navigator.pop(dialogContext, false),
+                    child: const Text('إلغاء')),
+                FilledButton(
+                    onPressed: () => Navigator.pop(
+                        dialogContext, controller.text == ownerPin),
+                    child: const Text('دخول'))
+              ],
+            ));
+    if (granted == true && context.mounted) {
+      Navigator.push(
+          context, MaterialPageRoute(builder: (_) => AdminPage(store: store)));
+    } else if (granted == false && context.mounted) {
+      ScaffoldMessenger.of(context)
+          .showSnackBar(const SnackBar(content: Text('رمز المالك غير صحيح')));
+    }
   }
 }
 
@@ -523,24 +658,30 @@ class _RoyalHero extends StatelessWidget {
 }
 
 class _CategoryTile extends StatelessWidget {
-  const _CategoryTile({required this.icon, required this.label});
+  const _CategoryTile(
+      {required this.icon, required this.label, required this.onTap});
   final IconData icon;
   final String label;
+  final VoidCallback onTap;
   @override
   Widget build(BuildContext context) => GlassCard(
       padding: const EdgeInsets.symmetric(vertical: 12, horizontal: 4),
-      child: Column(mainAxisAlignment: MainAxisAlignment.center, children: [
-        Icon(icon, size: 28, color: royalPurple),
-        const SizedBox(height: 8),
-        Text(label,
-            textAlign: TextAlign.center,
-            style: const TextStyle(fontSize: 11, color: Colors.white70))
-      ]));
+      child: InkWell(
+          onTap: onTap,
+          borderRadius: BorderRadius.circular(24),
+          child: Column(mainAxisAlignment: MainAxisAlignment.center, children: [
+            Icon(icon, size: 28, color: royalPurple),
+            const SizedBox(height: 8),
+            Text(label,
+                textAlign: TextAlign.center,
+                style: const TextStyle(fontSize: 11, color: Colors.white70))
+          ])));
 }
 
 class ProductsPage extends StatefulWidget {
-  const ProductsPage({super.key, required this.store});
+  const ProductsPage({super.key, required this.store, this.category});
   final LocalStore store;
+  final String? category;
   @override
   State<ProductsPage> createState() => _ProductsPageState();
 }
@@ -549,15 +690,14 @@ class _ProductsPageState extends State<ProductsPage> {
   String query = '';
   @override
   Widget build(BuildContext context) {
-    final products = widget.store.products
+    final products = widget.store.publishedProducts
+        .where(_matchesCategory)
         .where((p) => p.name.contains(query) || p.category.contains(query))
         .toList();
     return Column(children: [
       ShellHeader(
-          title: 'المتجر',
-          action: IconButton(
-              onPressed: () => _openFeatureHub(context),
-              icon: const Icon(Icons.dashboard_customize))),
+          title: widget.category == null ? 'المتجر' : widget.category!,
+          action: const SizedBox.shrink()),
       Padding(
           padding: const EdgeInsets.symmetric(horizontal: 20),
           child: TextField(
@@ -581,8 +721,13 @@ class _ProductsPageState extends State<ProductsPage> {
     ]);
   }
 
-  void _openFeatureHub(BuildContext context) => Navigator.of(context).push(
-      MaterialPageRoute(builder: (_) => FeatureHubPage(store: widget.store)));
+  bool _matchesCategory(Product product) {
+    final category = widget.category;
+    if (category == null || category == 'الكل') return true;
+    if (category == 'عروض') return product.offer;
+    if (category == 'رقمية') return product.category == 'رقمي';
+    return product.category == category;
+  }
 }
 
 class ProductCard extends StatelessWidget {
@@ -633,8 +778,17 @@ class ProductCard extends StatelessWidget {
               SizedBox(
                   width: double.infinity,
                   child: FilledButton(
-                      onPressed: () => store.addToCart(product),
-                      child: const Text('أضف للسلة'))),
+                      onPressed: product.stock > 0 && product.published
+                          ? () {
+                              final added = store.addToCart(product);
+                              ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+                                  content: Text(added
+                                      ? 'تمت إضافة المنتج إلى السلة'
+                                      : 'لا تتوفر كمية إضافية من هذا المنتج')));
+                            }
+                          : null,
+                      child:
+                          Text(product.stock > 0 ? 'أضف للسلة' : 'غير متاح'))),
           ]),
         ),
       );
@@ -670,10 +824,12 @@ class ProductDetailPage extends StatelessWidget {
                 fontSize: 25, color: royalPurple, fontWeight: FontWeight.bold)),
         const SizedBox(height: 24),
         FilledButton.icon(
-            onPressed: () {
-              store.addToCart(product);
-              Navigator.pop(context);
-            },
+            onPressed: product.stock > 0 && product.published
+                ? () {
+                    store.addToCart(product);
+                    Navigator.pop(context);
+                  }
+                : null,
             icon: const Icon(Icons.add_shopping_cart),
             label: const Text('إضافة إلى السلة'))
       ]));
@@ -684,8 +840,9 @@ class FavoritesPage extends StatelessWidget {
   final LocalStore store;
   @override
   Widget build(BuildContext context) {
-    final items =
-        store.products.where((p) => store.favorites.contains(p.id)).toList();
+    final items = store.publishedProducts
+        .where((p) => store.favorites.contains(p.id))
+        .toList();
     return Column(children: [
       const ShellHeader(title: 'المفضلة'),
       Expanded(
@@ -711,8 +868,12 @@ class CartPage extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final items = store.cart.entries
-        .map((e) =>
-            MapEntry(store.products.firstWhere((p) => p.id == e.key), e.value))
+        .map((e) {
+          final product =
+              store.products.where((p) => p.id == e.key).firstOrNull;
+          return product == null ? null : MapEntry(product, e.value);
+        })
+        .whereType<MapEntry<Product, int>>()
         .toList();
     return Column(children: [
       const ShellHeader(title: 'السلة'),
@@ -723,8 +884,12 @@ class CartPage extends StatelessWidget {
             child: ListView(padding: const EdgeInsets.all(20), children: [
           ...items.map((item) => Card(
               child: ListTile(
+                  leading: const CircleAvatar(
+                      backgroundColor: royalPurple,
+                      child: Icon(Icons.inventory_2_outlined)),
                   title: Text(item.key.name),
-                  subtitle: Text('${item.key.price.toStringAsFixed(2)} ر.س'),
+                  subtitle: Text(
+                      '${item.key.description}\n${item.key.price.toStringAsFixed(2)} ر.س × ${item.value}'),
                   trailing: Row(mainAxisSize: MainAxisSize.min, children: [
                     IconButton(
                         onPressed: () =>
@@ -737,7 +902,10 @@ class CartPage extends StatelessWidget {
                         icon: const Icon(Icons.add))
                   ])))),
           const SizedBox(height: 20),
-          Text('الإجمالي: ${store.total.toStringAsFixed(2)} ر.س',
+          const Divider(),
+          Text('ملخص الفاتورة', style: Theme.of(context).textTheme.titleLarge),
+          const SizedBox(height: 6),
+          Text('الإجمالي النهائي: ${store.total.toStringAsFixed(2)} ر.س',
               style:
                   const TextStyle(fontSize: 22, fontWeight: FontWeight.bold)),
           const SizedBox(height: 12),
@@ -745,10 +913,10 @@ class CartPage extends StatelessWidget {
               onPressed: () async {
                 await store.checkout();
                 if (context.mounted)
-                  ScaffoldMessenger.of(context).showSnackBar(
-                      const SnackBar(content: Text('تم إنشاء الطلب محليًا')));
+                  ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+                      content: Text('تم إنشاء الطلب بانتظار مراجعة الدفع')));
               },
-              child: const Text('تأكيد الطلب التجريبي')),
+              child: const Text('إرسال الطلب')),
         ])),
     ]);
   }
@@ -804,33 +972,27 @@ class ProfilePage extends StatelessWidget {
             leading: const Icon(Icons.language),
             title: const Text('اللغة'),
             trailing: Text(store.english ? 'English' : 'العربية'),
-            onTap: () => store.saveSettings(setEnglish: !store.english)),
-        ListTile(
-            leading: const Icon(Icons.admin_panel_settings_outlined),
-            title: const Text('لوحة الإدارة'),
-            onTap: () => Navigator.push(context,
-                MaterialPageRoute(builder: (_) => AdminPage(store: store)))),
-        ListTile(
-            leading: const Icon(Icons.dashboard_outlined),
-            title: const Text('كل الواجهات والميزات'),
-            onTap: () => Navigator.push(
-                context,
-                MaterialPageRoute(
-                    builder: (_) => FeatureHubPage(store: store))))
+            onTap: () => store.saveSettings(setEnglish: !store.english))
       ]);
 }
 
 class AdminPage extends StatelessWidget {
   const AdminPage({super.key, required this.store});
   final LocalStore store;
+
   @override
-  Widget build(BuildContext context) => Scaffold(
-        appBar: AppBar(title: const Text('لوحة الإدارة')),
-        body: ListView(padding: const EdgeInsets.all(20), children: [
+  Widget build(BuildContext context) {
+    final pendingOrders =
+        store.orders.where((order) => order.status == 'بانتظار الدفع').toList();
+    return Scaffold(
+      appBar: AppBar(title: const Text('لوحة الإدارة')),
+      body: ListView(
+        padding: const EdgeInsets.all(20),
+        children: [
           GlassCard(
-              child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
                 Text('إدارة المتجر',
                     style: Theme.of(context)
                         .textTheme
@@ -838,36 +1000,76 @@ class AdminPage extends StatelessWidget {
                         ?.copyWith(fontWeight: FontWeight.bold)),
                 const SizedBox(height: 8),
                 Text(
-                    '${store.products.length} منتجات • ${store.orders.length} طلبات • ${store.favorites.length} مفضلة')
-              ])),
+                    '${store.products.length} منتجات • ${store.publishedProducts.length} منشورة'),
+                Text(
+                    '${store.orders.length} طلبات • ${store.revenue.toStringAsFixed(2)} ر.س إيرادات مكتملة'),
+                Text('${pendingOrders.length} بانتظار الدفع'),
+              ],
+            ),
+          ),
           const SizedBox(height: 16),
           FilledButton.icon(
-              onPressed: () => showDialog(
-                  context: context,
-                  builder: (_) => ProductEditor(store: store)),
-              icon: const Icon(Icons.add),
-              label: const Text('إضافة منتج')),
-          ...store.products.map((p) => Card(
-              child: ListTile(
-                  title: Text(p.name),
-                  subtitle: Text('${p.price} ر.س • ${p.category}'),
-                  trailing: Wrap(children: [
+            onPressed: () => showDialog(
+                context: context, builder: (_) => ProductEditor(store: store)),
+            icon: const Icon(Icons.add),
+            label: const Text('إضافة منتج'),
+          ),
+          for (final order in store.orders) _orderCard(context, order),
+          const Divider(),
+          for (final product in store.products) _productCard(context, product),
+        ],
+      ),
+    );
+  }
+
+  Widget _orderCard(BuildContext context, OrderRecord order) => Card(
+        child: ListTile(
+          leading: const Icon(Icons.receipt_long),
+          title: Text(order.id),
+          subtitle:
+              Text('${order.total.toStringAsFixed(2)} ر.س • ${order.status}'),
+          trailing: order.status == 'بانتظار الدفع'
+              ? Wrap(
+                  children: [
                     IconButton(
-                        onPressed: () => showDialog(
-                            context: context,
-                            builder: (_) =>
-                                ProductEditor(store: store, product: p)),
-                        icon: const Icon(Icons.edit)),
+                        tooltip: 'قبول',
+                        onPressed: () =>
+                            store.updateOrderStatus(order, 'مقبول'),
+                        icon: const Icon(Icons.check, color: Colors.green)),
                     IconButton(
-                        onPressed: () {
-                          store.products.remove(p);
-                          store.persist();
-                          store.notifyListeners();
-                        },
-                        icon:
-                            const Icon(Icons.delete_outline, color: Colors.red))
-                  ])))),
-        ]),
+                        tooltip: 'رفض',
+                        onPressed: () => store.updateOrderStatus(order, 'مرفوض',
+                            reason: 'رفض من لوحة المالك'),
+                        icon: const Icon(Icons.close, color: Colors.red)),
+                  ],
+                )
+              : null,
+        ),
+      );
+
+  Widget _productCard(BuildContext context, Product product) => Card(
+        child: ListTile(
+          title: Text('${product.name} ${product.published ? '' : '(مخفي)'}'),
+          subtitle: Text(
+              '${product.price} ر.س • ${product.category} • مخزون ${product.stock}'),
+          trailing: Wrap(
+            children: [
+              IconButton(
+                  onPressed: () => showDialog(
+                      context: context,
+                      builder: (_) =>
+                          ProductEditor(store: store, product: product)),
+                  icon: const Icon(Icons.edit)),
+              IconButton(
+                  onPressed: () {
+                    store.products.remove(product);
+                    store.persist();
+                    store.notifyListeners();
+                  },
+                  icon: const Icon(Icons.delete_outline, color: Colors.red)),
+            ],
+          ),
+        ),
       );
 }
 
@@ -889,7 +1091,8 @@ class _ProductEditorState extends State<ProductEditor> {
       TextEditingController(text: widget.product?.category ?? 'رقمي');
   late final stock =
       TextEditingController(text: widget.product?.stock.toString() ?? '0');
-  String imagePath = '';
+  late String imagePath = widget.product?.imagePath ?? '';
+  late bool published = widget.product?.published ?? true;
   @override
   Widget build(BuildContext context) => AlertDialog(
           title: Text(widget.product == null ? 'إضافة منتج' : 'تعديل منتج'),
@@ -912,6 +1115,11 @@ class _ProductEditorState extends State<ProductEditor> {
                 controller: stock,
                 keyboardType: TextInputType.number,
                 decoration: const InputDecoration(labelText: 'المخزون')),
+            SwitchListTile(
+                contentPadding: EdgeInsets.zero,
+                title: const Text('نشر المنتج للعملاء'),
+                value: published,
+                onChanged: (value) => setState(() => published = value)),
             const SizedBox(height: 12),
             OutlinedButton.icon(
                 onPressed: () async {
@@ -942,6 +1150,7 @@ class _ProductEditorState extends State<ProductEditor> {
                   p.category = category.text;
                   p.stock = int.tryParse(stock.text) ?? 0;
                   p.imagePath = imagePath;
+                  p.published = published;
                   if (old == null) widget.store.products.add(p);
                   widget.store.persist();
                   widget.store.notifyListeners();
