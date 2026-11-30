@@ -1015,7 +1015,7 @@ class ProfilePage extends StatelessWidget {
             title: const Text('MOSTASH DEVICE PROFILE'),
             subtitle: const Text('إعداد الجهاز وإدارة التسجيل'),
             onTap: () => Navigator.of(context).push(MaterialPageRoute(
-                builder: (_) => DeviceProfilePage(store: store))),
+                builder: (_) => DeviceProfilePage(store: store)))),
       ]);
 }
 
@@ -1078,7 +1078,7 @@ class DeviceProfilePage extends StatelessWidget {
               subtitle: Text('${device.status} • ${device.createdAt.day}/${device.createdAt.month}/${device.createdAt.year}'),
               trailing: IconButton(icon: const Icon(Icons.link_off), tooltip: 'إلغاء الربط', onPressed: () => store.unlinkDevice(device)),
             )),
-        ],
+        ]),
       );
 }
 

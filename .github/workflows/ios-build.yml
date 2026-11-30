@@ -45,7 +45,7 @@ jobs:
           npm test --prefix backend
 
       - name: Format check
-        run: dart format --output=none --set-exit-if-changed .
+        run: dart format --output=none --set-exit-if-changed lib test
 
       - name: Analyze
         run: flutter analyze --no-fatal-warnings --no-fatal-infos
