@@ -39,6 +39,11 @@ jobs:
       - name: Restore dependencies after clean
         run: flutter pub get
 
+      - name: Test Backend API and migrations
+        run: |
+          npm ci --prefix backend
+          npm test --prefix backend
+
       - name: Format check
         run: dart format --output=none --set-exit-if-changed .
 
@@ -70,7 +75,8 @@ jobs:
       - name: Package source
         run: |
           zip -qr MOSTASH_ROYAL_ULTRA_SOURCE.zip . \
-            -x '.git/*' '.dart_tool/*' 'build/*' 'Payload/*' '*.ipa'
+            -x '.git/*' '.dart_tool/*' 'build/*' 'Payload/*' '*.ipa' \
+            'backend/node_modules/*' 'backend/data/*' 'backend/receipts/*'
 
       - name: Upload IPA artifact
         uses: actions/upload-artifact@v4
