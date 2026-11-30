@@ -1,0 +1,126 @@
+import express from 'express';
+import cors from 'cors';
+import helmet from 'helmet';
+import multer from 'multer';
+import Database from 'better-sqlite3';
+import { OAuth2Client } from 'google-auth-library';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const DATA_DIR = process.env.MOSTASH_DATA_DIR || path.join(ROOT, 'data');
+const RECEIPT_DIR = path.join(DATA_DIR, 'receipts');
+fs.mkdirSync(RECEIPT_DIR, { recursive: true });
+const db = new Database(path.join(DATA_DIR, 'mostash.sqlite'));
+db.pragma('foreign_keys = ON');
+db.exec(fs.readFileSync(path.join(ROOT, 'migrations/001_initial.sql'), 'utf8'));
+const now = () => new Date().toISOString();
+const id = (prefix) => `${prefix}_${crypto.randomUUID()}`;
+const hash = (value) => crypto.createHash('sha256').update(value).digest('hex');
+const google = new OAuth2Client(process.env.GOOGLE_CLIENT_ID);
+const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 5 * 1024 * 1024 }, fileFilter: (_, file, cb) => cb(null, ['image/png', 'image/jpeg', 'application/pdf'].includes(file.mimetype)) });
+
+function audit(actor, action, type, entity, metadata = {}) {
+  db.prepare('INSERT INTO audit_logs (actor_user_id,action,entity_type,entity_id,metadata_json,created_at) VALUES (?,?,?,?,?,?)')
+    .run(actor.id, action, type, entity, JSON.stringify(metadata), now());
+}
+function notify(userId, message) {
+  db.prepare('INSERT INTO notifications (id,user_id,message,created_at) VALUES (?,?,?,?)').run(id('ntf'), userId, message, now());
+}
+function auth(req, res, next) {
+  const raw = req.get('authorization')?.replace(/^Bearer\s+/i, '');
+  if (!raw) return res.status(401).json({ error: 'authentication_required' });
+  const row = db.prepare(`SELECT u.* FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.token_hash=? AND s.expires_at>?`).get(hash(raw), now());
+  if (!row) return res.status(401).json({ error: 'invalid_or_expired_session' });
+  req.user = row; next();
+}
+function owner(req, res, next) { if (req.user?.role !== 'owner') return res.status(403).json({ error: 'owner_only' }); next(); }
+function publicProduct(row) { return { ...row, published: Boolean(row.published), offer: Boolean(row.offer) }; }
+
+export const app = express();
+app.use(helmet());
+app.use(cors({ origin: process.env.CORS_ORIGIN?.split(',') || false }));
+app.use(express.json({ limit: '1mb' }));
+app.get('/health', (_, res) => res.json({ ok: true, database: 'sqlite', time: now() }));
+
+app.post('/api/auth/google', async (req, res) => {
+  if (!process.env.GOOGLE_CLIENT_ID) return res.status(503).json({ error: 'google_oauth_not_configured' });
+  try {
+    const ticket = await google.verifyIdToken({ idToken: req.body?.idToken, audience: process.env.GOOGLE_CLIENT_ID });
+    const payload = ticket.getPayload();
+    if (!payload?.sub || !payload.email || payload.email_verified !== true) return res.status(401).json({ error: 'google_identity_not_verified' });
+    const timestamp = now();
+    const existing = db.prepare('SELECT * FROM users WHERE google_sub=?').get(payload.sub);
+    const user = existing || { id: id('usr'), google_sub: payload.sub, email: payload.email, name: payload.name || payload.email };
+    db.prepare(`INSERT INTO users (id,google_sub,email,name,role,created_at,updated_at) VALUES (?,?,?,?,?,?,?) ON CONFLICT(google_sub) DO UPDATE SET email=excluded.email,name=excluded.name,updated_at=excluded.updated_at`)
+      .run(user.id, user.google_sub, user.email, user.name, existing?.role || 'customer', existing?.created_at || timestamp, timestamp);
+    const token = crypto.randomBytes(32).toString('base64url');
+    db.prepare('INSERT INTO sessions (id,user_id,token_hash,expires_at,created_at) VALUES (?,?,?,?,?)')
+      .run(id('ses'), user.id, hash(token), new Date(Date.now() + 7 * 86400000).toISOString(), timestamp);
+    res.json({ token, user: db.prepare('SELECT id,email,name,role,created_at FROM users WHERE id=?').get(user.id) });
+  } catch { res.status(401).json({ error: 'invalid_google_token' }); }
+});
+app.post('/api/auth/logout', auth, (req, res) => { const raw = req.get('authorization').replace(/^Bearer\s+/i, ''); db.prepare('DELETE FROM sessions WHERE token_hash=?').run(hash(raw)); res.status(204).end(); });
+app.get('/api/me', auth, (req, res) => res.json({ user: req.user }));
+app.get('/api/products', (req, res) => {
+  const rows = db.prepare(`SELECT p.*, c.name category FROM products p LEFT JOIN categories c ON c.id=p.category_id WHERE p.published=1 AND (c.published IS NULL OR c.published=1) ORDER BY p.created_at DESC`).all();
+  res.json({ products: rows.map(publicProduct) });
+});
+app.get('/api/categories', (_, res) => res.json({ categories: db.prepare('SELECT * FROM categories WHERE published=1 ORDER BY name').all() }));
+
+app.post('/api/orders', auth, (req, res) => {
+  const items = Array.isArray(req.body?.items) ? req.body.items : [];
+  if (!items.length || !req.body.paymentMethod) return res.status(400).json({ error: 'items_and_payment_method_required' });
+  try {
+    const create = db.transaction(() => {
+      let total = 0; const snapshots = [];
+      for (const item of items) {
+        const product = db.prepare('SELECT * FROM products WHERE id=? AND published=1').get(item.productId);
+        const quantity = Number(item.quantity);
+        if (!product || !Number.isInteger(quantity) || quantity < 1 || quantity > product.stock) throw new Error('product_unavailable');
+        total += product.price * quantity; snapshots.push({ product, quantity });
+      }
+      const orderId = id('ord');
+      db.prepare('INSERT INTO orders (id,user_id,payment_method,total,created_at,updated_at) VALUES (?,?,?,?,?,?)').run(orderId, req.user.id, req.body.paymentMethod, total, now(), now());
+      const addItem = db.prepare('INSERT INTO order_items (order_id,product_id,name_snapshot,description_snapshot,price_snapshot,quantity) VALUES (?,?,?,?,?,?)');
+      const reduce = db.prepare('UPDATE products SET stock=stock-?,updated_at=? WHERE id=?');
+      for (const x of snapshots) { addItem.run(orderId, x.product.id, x.product.name, x.product.description, x.product.price, x.quantity); reduce.run(x.quantity, now(), x.product.id); }
+      notify(req.user.id, `تم إنشاء الطلب ${orderId} بانتظار الدفع`);
+      audit(req.user, 'order.create', 'order', orderId, { total });
+      return orderId;
+    });
+    res.status(201).json({ order: getOrder(create, req.user.id) });
+  } catch (e) { res.status(409).json({ error: e.message === 'product_unavailable' ? e.message : 'order_creation_failed' }); }
+});
+function getOrder(orderId, userId) {
+  const order = db.prepare('SELECT * FROM orders WHERE id=? AND user_id=?').get(orderId, userId);
+  if (!order) return null; order.items = db.prepare('SELECT * FROM order_items WHERE order_id=?').all(orderId); order.receipt = db.prepare('SELECT id,media_type,size_bytes,created_at FROM payment_receipts WHERE order_id=?').get(orderId) || null; return order;
+}
+app.get('/api/orders', auth, (req, res) => res.json({ orders: db.prepare('SELECT * FROM orders WHERE user_id=? ORDER BY created_at DESC').all(req.user.id).map(o => ({ ...o, items: db.prepare('SELECT * FROM order_items WHERE order_id=?').all(o.id) })) }));
+app.get('/api/orders/:id', auth, (req, res) => { const order = req.user.role === 'owner' ? db.prepare('SELECT * FROM orders WHERE id=?').get(req.params.id) : db.prepare('SELECT * FROM orders WHERE id=? AND user_id=?').get(req.params.id, req.user.id); if (!order) return res.sendStatus(404); order.items = db.prepare('SELECT * FROM order_items WHERE order_id=?').all(order.id); res.json({ order }); });
+app.post('/api/orders/:id/receipt', auth, upload.single('receipt'), (req, res) => {
+  const order = db.prepare('SELECT * FROM orders WHERE id=? AND user_id=?').get(req.params.id, req.user.id);
+  if (!order || !req.file) return res.status(400).json({ error: 'order_and_receipt_required' });
+  const receiptId = id('rcp'); const filename = `${receiptId}${path.extname(req.file.originalname).toLowerCase()}`; const target = path.join(RECEIPT_DIR, filename); fs.writeFileSync(target, req.file.buffer);
+  db.prepare('INSERT OR REPLACE INTO payment_receipts (id,order_id,storage_path,media_type,size_bytes,sha256,created_at) VALUES (?,?,?,?,?,?,?)').run(receiptId, order.id, target, req.file.mimetype, req.file.size, hash(req.file.buffer.toString('base64')), now());
+  db.prepare('UPDATE orders SET status=?,updated_at=? WHERE id=?').run('under_review', now(), order.id); notify(req.user.id, `تم رفع إيصال الطلب ${order.id} وهو قيد المراجعة`); audit(req.user, 'receipt.upload', 'order', order.id, { size: req.file.size, type: req.file.mimetype }); res.status(201).json({ ok: true, status: 'under_review' });
+});
+
+app.use('/api/owner', auth, owner);
+app.get('/api/owner/orders', (req, res) => res.json({ orders: db.prepare(`SELECT o.*,u.email,u.name FROM orders o JOIN users u ON u.id=o.user_id ORDER BY o.created_at DESC`).all() }));
+app.patch('/api/owner/orders/:id/status', (req, res) => {
+  const allowed = ['under_review','accepted','rejected','completed']; const { status, reason = '' } = req.body || {}; if (!allowed.includes(status)) return res.status(400).json({ error: 'invalid_status' });
+  const order = db.prepare('SELECT * FROM orders WHERE id=?').get(req.params.id); if (!order) return res.sendStatus(404);
+  db.prepare('UPDATE orders SET status=?,rejection_reason=?,updated_at=? WHERE id=?').run(status, reason, now(), order.id); notify(order.user_id, `تحديث الطلب ${order.id}: ${status}${reason ? ` — ${reason}` : ''}`); audit(req.user, 'order.status.update', 'order', order.id, { status, reason }); res.json({ ok: true });
+});
+app.get('/api/owner/receipts/:orderId', (req, res) => { const receipt = db.prepare('SELECT * FROM payment_receipts WHERE order_id=?').get(req.params.orderId); if (!receipt || !fs.existsSync(receipt.storage_path)) return res.sendStatus(404); audit(req.user, 'receipt.view', 'order', req.params.orderId); res.type(receipt.media_type).sendFile(path.resolve(receipt.storage_path)); });
+app.post('/api/owner/products', (req, res) => { const b=req.body||{}; if (!b.name || !Number.isFinite(Number(b.price))) return res.status(400).json({error:'name_and_price_required'}); const productId=id('prd'); db.prepare('INSERT INTO products (id,name,description,price,category_id,stock,published,offer,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?)').run(productId,b.name,b.description||'',Number(b.price),b.categoryId||null,Number(b.stock||0),b.published?1:0,b.offer?1:0,now(),now()); audit(req.user,'product.create','product',productId); res.status(201).json({ product: db.prepare('SELECT * FROM products WHERE id=?').get(productId) }); });
+app.patch('/api/owner/products/:id', (req, res) => { const b=req.body||{}; const existing=db.prepare('SELECT * FROM products WHERE id=?').get(req.params.id); if(!existing)return res.sendStatus(404); db.prepare('UPDATE products SET name=?,description=?,price=?,category_id=?,stock=?,published=?,offer=?,updated_at=? WHERE id=?').run(b.name??existing.name,b.description??existing.description,Number(b.price??existing.price),b.categoryId??existing.category_id,Number(b.stock??existing.stock),b.published===undefined?existing.published:(b.published?1:0),b.offer===undefined?existing.offer:(b.offer?1:0),now(),existing.id); audit(req.user,'product.update','product',existing.id); res.json({ok:true}); });
+app.delete('/api/owner/products/:id', (req,res)=>{const p=db.prepare('SELECT id FROM products WHERE id=?').get(req.params.id);if(!p)return res.sendStatus(404);db.prepare('DELETE FROM products WHERE id=?').run(p.id);audit(req.user,'product.delete','product',p.id);res.status(204).end();});
+app.get('/api/owner/users', (req,res)=>res.json({users:db.prepare('SELECT id,email,name,role,created_at FROM users ORDER BY created_at DESC').all()}));
+app.get('/api/owner/audit', (req,res)=>res.json({logs:db.prepare('SELECT a.*,u.email actor_email FROM audit_logs a JOIN users u ON u.id=a.actor_user_id ORDER BY a.created_at DESC LIMIT 500').all()}));
+app.get('/api/notifications', auth, (req,res)=>res.json({notifications:db.prepare('SELECT * FROM notifications WHERE user_id=? ORDER BY created_at DESC').all(req.user.id)}));
+
+if (process.env.NODE_ENV !== 'test') app.listen(Number(process.env.PORT || 8080), () => console.log('MOSTASH backend listening on port', process.env.PORT || 8080));
