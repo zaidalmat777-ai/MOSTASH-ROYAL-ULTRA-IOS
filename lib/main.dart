@@ -365,7 +365,21 @@ class _SplashGateState extends State<SplashGate> with SingleTickerProviderStateM
   @override
   void dispose() { controller.dispose(); super.dispose(); }
   @override
-  Widget build(BuildContext context) => Scaffold(body: Center(child: FadeTransition(opacity: controller, child: Column(mainAxisSize: MainAxisSize.min, children: const [Text('♛', style: TextStyle(fontSize: 80, color: royalPurple)), Text('MØSTAĦ', style: TextStyle(fontSize: 32, fontWeight: FontWeight.w900, letterSpacing: 4)), Text('ROYAL ULTRA', style: TextStyle(color: royalPurple, letterSpacing: 3))])));
+  Widget build(BuildContext context) => Scaffold(
+        body: Center(
+          child: FadeTransition(
+            opacity: controller,
+            child: const Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Text('♛', style: TextStyle(fontSize: 80, color: royalPurple)),
+                Text('MØSTAĦ', style: TextStyle(fontSize: 32, fontWeight: FontWeight.w900, letterSpacing: 4)),
+                Text('ROYAL ULTRA', style: TextStyle(color: royalPurple, letterSpacing: 3)),
+              ],
+            ),
+          ),
+        ),
+      );
 }
 
 class HomeShell extends StatefulWidget {
