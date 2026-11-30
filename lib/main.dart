@@ -470,12 +470,14 @@ class ShellHeader extends StatelessWidget {
       this.action,
       this.showBrand = false,
       this.onBrandLongPress,
+      this.onBrandTap,
       this.onNotifications,
       this.onAccount});
   final String title;
   final Widget? action;
   final bool showBrand;
   final VoidCallback? onBrandLongPress;
+  final VoidCallback? onBrandTap;
   final VoidCallback? onNotifications;
   final VoidCallback? onAccount;
   @override
@@ -489,12 +491,12 @@ class ShellHeader extends StatelessWidget {
                     children: [
                         GestureDetector(
                             onLongPress: onBrandLongPress,
-                            child: const Text('MØSTAĦ',
-                                style: TextStyle(
-                                    fontSize: 26,
-                                    fontWeight: FontWeight.w900,
-                                    letterSpacing: 2,
-                                    color: Colors.white))),
+                            onTap: onBrandTap,
+                            child: Row(mainAxisSize: MainAxisSize.min, children: const [
+                              Text('♛', style: TextStyle(fontSize: 20, color: royalPurple)),
+                              SizedBox(width: 6),
+                              Text('MØSTAĦ', style: TextStyle(fontSize: 26, fontWeight: FontWeight.w900, letterSpacing: 2, color: Colors.white)),
+                            ])),
                         Text('ROYAL ULTRA STORE',
                             style: TextStyle(
                                 fontSize: 9,
@@ -540,6 +542,7 @@ class HomePage extends StatelessWidget {
         ShellHeader(
           title: '',
           showBrand: true,
+          onBrandTap: () => Navigator.of(context).pushAndRemoveUntil(MaterialPageRoute(builder: (_) => HomeShell(store: store)), (route) => false),
           onBrandLongPress: () => _openOwnerGate(context),
           onNotifications: () => Navigator.of(context).push(MaterialPageRoute(builder: (_) => NotificationsPage(store: store))),
           onAccount: () => Navigator.of(context).push(MaterialPageRoute(builder: (_) => ProfilePage(store: store))),
