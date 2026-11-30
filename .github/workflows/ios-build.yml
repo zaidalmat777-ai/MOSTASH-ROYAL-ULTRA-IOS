@@ -1,0 +1,89 @@
+name: MOSTASH ROYAL ULTRA iOS Build
+
+on:
+  workflow_dispatch:
+  push:
+    branches: ["main", "master"]
+
+permissions:
+  contents: read
+  actions: write
+
+jobs:
+  build-ios:
+    name: Build unsigned iOS IPA
+    runs-on: macos-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Show tool versions
+        run: |
+          flutter --version
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+
+      - name: Install Flutter dependencies
+        run: flutter pub get
+
+      - name: Clean project
+        run: flutter clean
+
+      - name: Restore dependencies after clean
+        run: flutter pub get
+
+      - name: Format check
+        run: dart format --output=none --set-exit-if-changed .
+
+      - name: Analyze
+        run: flutter analyze --no-fatal-warnings --no-fatal-infos
+
+      - name: Run tests
+        run: flutter test
+
+      - name: Build unsigned iOS application
+        run: flutter build ios --release --no-codesign
+
+      - name: Verify Bundle ID and create unsigned IPA
+        shell: bash
+        run: |
+          set -euo pipefail
+          APP_PATH="build/ios/iphoneos/Runner.app"
+          test -d "$APP_PATH"
+          BUNDLE_ID=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP_PATH/Info.plist")
+          echo "Bundle ID: $BUNDLE_ID"
+          test "$BUNDLE_ID" = "com.mostash.royal.ultra"
+          rm -rf Payload MOSTASH_ROYAL_ULTRA.ipa
+          mkdir Payload
+          cp -R "$APP_PATH" Payload/Runner.app
+          /usr/bin/ditto -c -k --sequesterRsrc --keepParent Payload MOSTASH_ROYAL_ULTRA.ipa
+          file MOSTASH_ROYAL_ULTRA.ipa
+          shasum -a 256 MOSTASH_ROYAL_ULTRA.ipa
+
+      - name: Package source
+        run: |
+          zip -qr MOSTASH_ROYAL_ULTRA_SOURCE.zip . \
+            -x '.git/*' '.dart_tool/*' 'build/*' 'Payload/*' '*.ipa'
+
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: MOSTASH_ROYAL_ULTRA-unsigned-ipa
+          path: MOSTASH_ROYAL_ULTRA.ipa
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload source artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: MOSTASH_ROYAL_ULTRA-source
+          path: MOSTASH_ROYAL_ULTRA_SOURCE.zip
+          if-no-files-found: error
+          retention-days: 14
