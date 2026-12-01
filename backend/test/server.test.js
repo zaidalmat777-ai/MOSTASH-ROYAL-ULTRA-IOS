@@ -9,6 +9,8 @@ import request from 'supertest';
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mostash-backend-'));
 process.env.NODE_ENV = 'test';
 process.env.MOSTASH_DATA_DIR = dir;
+process.env.MOSTASH_PRIMARY_OWNER_EMAIL = 'primary-owner@example.test';
+process.env.MOSTASH_PRIMARY_OWNER_PASSWORD = 'owner-bootstrap-pass';
 const { app, db } = await import('../src/server.js');
 
 test('health endpoint confirms persistent sqlite backend', async () => {
@@ -40,6 +42,21 @@ test('local registration and login use a hashed password and persistent session'
   assert.equal(me.body.user.email, 'local@example.test');
   assert.equal(db.prepare('SELECT COUNT(*) count FROM terms_acceptances WHERE user_id=?').get(registered.body.user.id).count >= 2, true);
   assert.equal(db.prepare("SELECT COUNT(*) count FROM login_audit WHERE user_id=? AND outcome='success'").get(registered.body.user.id).count >= 2, true);
+});
+
+test('primary owner is bootstrapped with owner role and customer access is denied', async () => {
+  const ownerLogin = await request(app).post('/api/auth/login').send({ email: 'primary-owner@example.test', password: 'owner-bootstrap-pass', termsAccepted: true });
+  assert.equal(ownerLogin.status, 200);
+  assert.equal(ownerLogin.body.user.role, 'owner');
+  assert.equal(db.prepare('SELECT role FROM users WHERE email=?').get('primary-owner@example.test').role, 'owner');
+  const ownerPanel = await request(app).get('/api/owner/stats').set('Authorization', `Bearer ${ownerLogin.body.token}`);
+  assert.equal(ownerPanel.status, 200);
+
+  const customerLogin = await request(app).post('/api/auth/login').send({ email: 'local@example.test', password: 'strong-pass-123', termsAccepted: true });
+  assert.equal(customerLogin.status, 200);
+  assert.equal(customerLogin.body.user.role, 'customer');
+  const denied = await request(app).get('/api/owner/stats').set('Authorization', `Bearer ${customerLogin.body.token}`);
+  assert.equal(denied.status, 403);
 });
 
 test('owner endpoints require a session', async () => {

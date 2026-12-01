@@ -31,6 +31,8 @@ for (const migration of fs.readdirSync(path.join(ROOT, 'migrations')).filter((na
 }
 const now = () => new Date().toISOString();
 const TERMS_VERSION = process.env.MOSTASH_TERMS_VERSION || '2026-12-01';
+const PRIMARY_OWNER_EMAIL = String(process.env.MOSTASH_PRIMARY_OWNER_EMAIL || '').trim().toLowerCase();
+const PRIMARY_OWNER_PASSWORD = process.env.MOSTASH_PRIMARY_OWNER_PASSWORD || '';
 const id = (prefix) => `${prefix}_${crypto.randomUUID()}`;
 const hash = (value) => crypto.createHash('sha256').update(value).digest('hex');
 function requestHash(req, header) { return hash(String(req.get(header) || req.ip || '')); }
@@ -49,6 +51,26 @@ function passwordMatches(password, encoded) {
   const actual = crypto.scryptSync(password, salt, 64).toString('hex');
   return crypto.timingSafeEqual(Buffer.from(actual, 'hex'), Buffer.from(digest, 'hex'));
 }
+function ensurePrimaryOwner() {
+  if (!PRIMARY_OWNER_EMAIL && !PRIMARY_OWNER_PASSWORD) return;
+  if (!PRIMARY_OWNER_EMAIL || PRIMARY_OWNER_PASSWORD.length < 8 || !/^\S+@\S+\.\S+$/.test(PRIMARY_OWNER_EMAIL)) {
+    throw new Error('MOSTASH_PRIMARY_OWNER_EMAIL and MOSTASH_PRIMARY_OWNER_PASSWORD must both be valid when configuring the primary owner');
+  }
+  const timestamp = now();
+  const user = db.prepare('SELECT * FROM users WHERE email=?').get(PRIMARY_OWNER_EMAIL);
+  if (!user) {
+    const userId = id('usr');
+    db.prepare('INSERT INTO users (id,google_sub,email,name,role,created_at,updated_at) VALUES (?,?,?,?,?,?,?)')
+      .run(userId, `local:${PRIMARY_OWNER_EMAIL}`, PRIMARY_OWNER_EMAIL, 'MOSTASH Royal Admin', 'owner', timestamp, timestamp);
+    db.prepare('INSERT INTO local_credentials (user_id,password_hash,created_at,updated_at) VALUES (?,?,?,?)')
+      .run(userId, passwordHash(PRIMARY_OWNER_PASSWORD), timestamp, timestamp);
+    return;
+  }
+  if (user.role !== 'owner') db.prepare('UPDATE users SET role=?,updated_at=? WHERE id=?').run('owner', timestamp, user.id);
+  const credential = db.prepare('SELECT user_id FROM local_credentials WHERE user_id=?').get(user.id);
+  if (!credential) db.prepare('INSERT INTO local_credentials (user_id,password_hash,created_at,updated_at) VALUES (?,?,?,?)').run(user.id, passwordHash(PRIMARY_OWNER_PASSWORD), timestamp, timestamp);
+}
+ensurePrimaryOwner();
 function issueSession(userId) {
   const token = crypto.randomBytes(32).toString('base64url');
   db.prepare('INSERT INTO sessions (id,user_id,token_hash,expires_at,created_at) VALUES (?,?,?,?,?)').run(id('ses'), userId, hash(token), new Date(Date.now() + 7 * 86400000).toISOString(), now());
