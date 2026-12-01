@@ -568,14 +568,14 @@ class HomePage extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final categories = [
-      (Icons.local_offer_rounded, 'عروض'),
-      (Icons.music_note_rounded, 'موسيقى'),
-      (Icons.sports_esports_rounded, 'ألعاب'),
-      (Icons.folder_copy_rounded, 'ملفات'),
+      (Icons.apps_rounded, 'الكل'),
+      (Icons.star_rounded, 'تطبيقات بلس'),
+      (Icons.sports_esports_rounded, 'الألعاب'),
+      (Icons.emoji_events_rounded, 'Yalla Ludo'),
     ];
-    final featured = store.publishedProducts.take(4).toList();
+    final products = store.publishedProducts;
     return ListView(
-      padding: const EdgeInsets.only(bottom: 24),
+      padding: const EdgeInsets.only(bottom: 30),
       children: [
         ShellHeader(
           title: '',
@@ -586,121 +586,165 @@ class HomePage extends StatelessWidget {
           onNotifications: () => Navigator.of(context).push(MaterialPageRoute(builder: (_) => NotificationsPage(store: store))),
           onNotificationsLongPress: () => _openOwnerGate(context),
           onAccount: () => Navigator.of(context).push(MaterialPageRoute(builder: (_) => ProfilePage(store: store))),
-          action: IconButton(
-            onPressed: () => store.saveSettings(setEnglish: !store.english),
-            icon: const Icon(Icons.language),
+          action: IconButton(onPressed: () => store.saveSettings(setEnglish: !store.english), icon: const Icon(Icons.language)),
+        ),
+        Padding(padding: const EdgeInsets.symmetric(horizontal: 16), child: _PromoBanner(store: store, onTap: () => _openCategory(context, 'عروض'))),
+        const SizedBox(height: 18),
+        const _SectionTitle(title: 'التصنيفات'),
+        SizedBox(
+          height: 58,
+          child: ListView.separated(
+            padding: const EdgeInsets.symmetric(horizontal: 16),
+            scrollDirection: Axis.horizontal,
+            itemCount: categories.length,
+            separatorBuilder: (_, __) => const SizedBox(width: 8),
+            itemBuilder: (_, i) => _CategoryChip(icon: categories[i].$1, label: categories[i].$2, selected: i == 0, onTap: () => _openCategory(context, categories[i].$2)),
           ),
         ),
-        Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 20),
-          child: _RoyalHero(
-            onTap: () => Navigator.push(
-              context,
-              MaterialPageRoute(builder: (_) => ProductsPage(store: store)),
-            ),
-          ),
-        ),
-        const SizedBox(height: 24),
-        const _SectionTitle(
-          title: 'التصنيفات',
-          action: Text('عرض الكل',
-              style: TextStyle(color: royalPurple, fontSize: 12)),
-        ),
-        Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 20),
-          child: GridView.count(
-            shrinkWrap: true,
-            physics: const NeverScrollableScrollPhysics(),
-            crossAxisCount: 4,
-            crossAxisSpacing: 9,
-            mainAxisSpacing: 9,
-            childAspectRatio: .88,
-            children: [
-              for (final category in categories)
-                _CategoryTile(
-                  icon: category.$1,
-                  label: category.$2,
-                  onTap: () => _openCategory(context, category.$2),
-                ),
-            ],
-          ),
-        ),
-        const SizedBox(height: 26),
+        const SizedBox(height: 20),
         _SectionTitle(
-          title: 'منتجات مميزة',
-          action: InkWell(
-            onTap: () => Navigator.push(
-              context,
-              MaterialPageRoute(builder: (_) => ProductsPage(store: store)),
-            ),
-            child: const Text('عرض الكل',
-                style: TextStyle(color: royalPurple, fontSize: 12)),
-          ),
+          title: 'أحدث التطبيقات',
+          action: InkWell(onTap: () => Navigator.push(context, MaterialPageRoute(builder: (_) => ProductsPage(store: store))), child: const Text('عرض الكل', style: TextStyle(color: royalPurple, fontSize: 12))),
         ),
-        Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 20),
-          child: GridView.count(
-            shrinkWrap: true,
-            physics: const NeverScrollableScrollPhysics(),
-            crossAxisCount: 2,
-            crossAxisSpacing: 12,
-            mainAxisSpacing: 12,
-            childAspectRatio: .64,
-            children: [
-              for (final product in featured)
-                ProductCard(product: product, store: store),
-            ],
-          ),
-        ),
+        if (products.isEmpty)
+          const Padding(padding: EdgeInsets.all(30), child: Center(child: Text('لا توجد تطبيقات منشورة حاليًا')))
+        else
+          ...products.map((product) => _HomeAppCard(product: product, store: store)),
       ],
     );
   }
 
   void _openCategory(BuildContext context, String category) {
-    Navigator.push(
-      context,
-      MaterialPageRoute(
-        builder: (_) => ProductsPage(
-          store: store,
-          category: category == 'الكل' ? null : category,
-        ),
-      ),
-    );
+    Navigator.push(context, MaterialPageRoute(builder: (_) => ProductsPage(store: store, category: category == 'الكل' ? null : category)));
   }
 
   Future<void> _openOwnerGate(BuildContext context) async {
     if (ownerPin.isEmpty) {
-      ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('لوحة المالك غير مفعلة لهذا البناء')));
+      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('لوحة المالك غير مفعلة لهذا البناء')));
       return;
     }
     final controller = TextEditingController();
-    final granted = await showDialog<bool>(
-        context: context,
-        builder: (dialogContext) => AlertDialog(
-              title: const Text('دخول المالك'),
-              content: TextField(
-                  controller: controller,
-                  obscureText: true,
-                  autofocus: true,
-                  decoration: const InputDecoration(labelText: 'رمز المالك')),
-              actions: [
-                TextButton(
-                    onPressed: () => Navigator.pop(dialogContext, false),
-                    child: const Text('إلغاء')),
-                FilledButton(
-                    onPressed: () => Navigator.pop(
-                        dialogContext, controller.text == ownerPin),
-                    child: const Text('دخول'))
-              ],
-            ));
-    if (granted == true && context.mounted) {
-      Navigator.push(
-          context, MaterialPageRoute(builder: (_) => AdminPage(store: store)));
-    } else if (granted == false && context.mounted) {
-      ScaffoldMessenger.of(context)
-          .showSnackBar(const SnackBar(content: Text('رمز المالك غير صحيح')));
-    }
+    final granted = await showDialog<bool>(context: context, builder: (dialogContext) => AlertDialog(
+      title: const Text('دخول المالك'),
+      content: TextField(controller: controller, obscureText: true, autofocus: true, decoration: const InputDecoration(labelText: 'رمز المالك')),
+      actions: [
+        TextButton(onPressed: () => Navigator.pop(dialogContext, false), child: const Text('إلغاء')),
+        FilledButton(onPressed: () => Navigator.pop(dialogContext, controller.text == ownerPin), child: const Text('دخول')),
+      ],
+    ));
+    if (granted == true && context.mounted) Navigator.push(context, MaterialPageRoute(builder: (_) => AdminPage(store: store)));
+    if (granted == false && context.mounted) ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('رمز المالك غير صحيح')));
+  }
+}
+
+class _PromoBanner extends StatelessWidget {
+  const _PromoBanner({required this.store, required this.onTap});
+  final LocalStore store;
+  final VoidCallback onTap;
+  @override
+  Widget build(BuildContext context) {
+    final offers = store.publishedProducts.where((p) => p.offer).toList();
+    return InkWell(
+      onTap: onTap,
+      borderRadius: BorderRadius.circular(28),
+      child: Container(
+        height: 178,
+        padding: const EdgeInsets.all(18),
+        decoration: BoxDecoration(
+          borderRadius: BorderRadius.circular(28),
+          gradient: const LinearGradient(colors: [Color(0xFF20103C), Color(0xFF071B2E), Color(0xFF173D3A)]),
+          border: Border.all(color: const Color(0xFFB47CFF), width: 1.5),
+          boxShadow: const [BoxShadow(color: Color(0x553F00FF), blurRadius: 22)],
+        ),
+        child: Row(children: [
+          Expanded(child: Column(crossAxisAlignment: CrossAxisAlignment.start, mainAxisAlignment: MainAxisAlignment.center, children: [
+            const Text('♛  MOSTASH ROYAL', style: TextStyle(color: Color(0xFFFFD86B), fontWeight: FontWeight.bold, letterSpacing: 1)),
+            const SizedBox(height: 10),
+            Text(offers.isEmpty ? 'منتجاتك الرقمية في مكان واحد' : 'عرض خاص على ${offers.first.name}', style: const TextStyle(fontSize: 20, fontWeight: FontWeight.w900)),
+            const SizedBox(height: 7),
+            Text(offers.isEmpty ? 'تصفح التطبيقات المنشورة' : 'اكتشف العرض المتاح الآن', style: const TextStyle(color: Colors.white70)),
+            const SizedBox(height: 12),
+            const Text('استكشف الآن  ‹', style: TextStyle(color: Color(0xFFD0A7FF), fontWeight: FontWeight.bold)),
+          ])),
+          const Text('♛', style: TextStyle(fontSize: 64, color: Color(0xFFFFC857), shadows: [Shadow(color: Color(0xFF8A2BE2), blurRadius: 24)])),
+        ]),
+      ),
+    );
+  }
+}
+
+class _CategoryChip extends StatelessWidget {
+  const _CategoryChip({required this.icon, required this.label, required this.selected, required this.onTap});
+  final IconData icon;
+  final String label;
+  final bool selected;
+  final VoidCallback onTap;
+  @override
+  Widget build(BuildContext context) => InkWell(
+    onTap: onTap,
+    borderRadius: BorderRadius.circular(22),
+    child: Container(
+      padding: const EdgeInsets.symmetric(horizontal: 16),
+      decoration: BoxDecoration(
+        borderRadius: BorderRadius.circular(22),
+        gradient: selected ? const LinearGradient(colors: [Color(0xFF9A36FF), Color(0xFF491B92)]) : const LinearGradient(colors: [Color(0xFF211F35), Color(0xFF0D1928)]),
+        border: Border.all(color: selected ? const Color(0xFFE7B5FF) : Colors.white24),
+        boxShadow: selected ? const [BoxShadow(color: Color(0x663F00FF), blurRadius: 14)] : null,
+      ),
+      child: Row(children: [Icon(icon, size: 18, color: Colors.white), const SizedBox(width: 6), Text(label, style: const TextStyle(fontWeight: FontWeight.bold))]),
+    ),
+  );
+}
+
+class _HomeAppCard extends StatelessWidget {
+  const _HomeAppCard({required this.product, required this.store});
+  final Product product;
+  final LocalStore store;
+  @override
+  Widget build(BuildContext context) => Padding(
+    padding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
+    child: InkWell(
+      onTap: () => Navigator.push(context, MaterialPageRoute(builder: (_) => ProductDetailPage(product: product, store: store))),
+      borderRadius: BorderRadius.circular(24),
+      child: Container(
+        padding: const EdgeInsets.all(12),
+        decoration: BoxDecoration(
+          borderRadius: BorderRadius.circular(24),
+          gradient: const LinearGradient(colors: [Color(0xFF111C37), Color(0xFF1D1233), Color(0xFF102D2C)]),
+          border: Border.all(color: const Color(0x885E87FF)),
+          boxShadow: const [BoxShadow(color: Color(0x443D00FF), blurRadius: 16)],
+        ),
+        child: Row(children: [
+          _ProductVisual(product: product),
+          const SizedBox(width: 12),
+          Expanded(child: Column(crossAxisAlignment: CrossAxisAlignment.end, children: [
+            Text(product.name, maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 18, fontWeight: FontWeight.w900)),
+            const SizedBox(height: 4),
+            Text(product.ipaVersion.isEmpty ? 'تطبيق رقمي' : 'الإصدار: ${product.ipaVersion}', style: const TextStyle(color: Colors.white70)),
+            Text(product.description.isEmpty ? 'منتج رقمي منشور' : product.description, maxLines: 2, overflow: TextOverflow.ellipsis, textAlign: TextAlign.right, style: const TextStyle(color: Colors.white60, fontSize: 12)),
+            const SizedBox(height: 7),
+            Row(mainAxisAlignment: MainAxisAlignment.end, children: [
+              Text('${product.price.toStringAsFixed(0)} ر.س', style: const TextStyle(color: Color(0xFFFFD86B), fontWeight: FontWeight.bold)),
+              const SizedBox(width: 8),
+              IconButton(onPressed: () => store.toggleFavorite(product.id), icon: Icon(store.favorites.contains(product.id) ? Icons.favorite : Icons.favorite_border, color: const Color(0xFFB77CFF))),
+            ]),
+          ])),
+          const SizedBox(width: 8),
+          SizedBox(width: 82, child: FilledButton(onPressed: product.stock > 0 ? () => Navigator.push(context, MaterialPageRoute(builder: (_) => ProductDetailPage(product: product, store: store))) : null, child: const Text('تثبيت'))),
+        ]),
+      ),
+    ),
+  );
+}
+
+class _ProductVisual extends StatelessWidget {
+  const _ProductVisual({required this.product});
+  final Product product;
+  @override
+  Widget build(BuildContext context) {
+    final path = product.imagePath;
+    final image = path.isNotEmpty && File(path).existsSync() ? Image.file(File(path), fit: BoxFit.cover) : const Icon(Icons.apps_rounded, size: 42, color: Colors.white);
+    return Container(width: 76, height: 76, clipBehavior: Clip.antiAlias, decoration: BoxDecoration(borderRadius: BorderRadius.circular(18), gradient: const LinearGradient(colors: [Color(0xFFB12EFF), Color(0xFF00A88A)])), child: image);
   }
 }
 
