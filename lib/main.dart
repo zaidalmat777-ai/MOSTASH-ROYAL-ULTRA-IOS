@@ -1172,16 +1172,6 @@ class _ReferenceHeader extends StatelessWidget {
             onPressed: () => Navigator.of(context).push(MaterialPageRoute(builder: (_) => NotificationsPage(store: store))),
             icon: Badge(label: store.unreadNotificationCount == 0 ? null : Text('${store.unreadNotificationCount}'), child: const Icon(Icons.notifications_rounded, color: Color(0xFFD7B0FF), size: 27)),
           ),
-          if (store.isOwnerAccount)
-            IconButton(
-              tooltip: 'لوحة المدير',
-              onPressed: () async {
-                store.ownerUnlocked = true;
-                await Navigator.push(context, MaterialPageRoute(builder: (_) => AdminPage(store: store)));
-                store.ownerUnlocked = false;
-              },
-              icon: const Icon(Icons.admin_panel_settings_rounded, color: Color(0xFFFFD26B), size: 28),
-            ),
           IconButton(
             onPressed: () => Navigator.of(context).push(MaterialPageRoute(builder: (_) => ProductsPage(store: store))),
             icon: const Icon(Icons.search_rounded, color: Color(0xFFD7B0FF), size: 29),
@@ -2303,6 +2293,28 @@ class ProfilePage extends StatelessWidget {
               _ProfileMenuTile(icon: Icons.support_agent_outlined, title: 'الدعم والشكاوى', subtitle: 'تسجيل محلي على هذا الجهاز فقط', onTap: () => Navigator.of(context).push(MaterialPageRoute(builder: (_) => ComplaintPage(store: store)))),
               _ProfileMenuTile(icon: Icons.settings_outlined, title: 'الإعدادات', subtitle: 'اللغة والمظهر والإشعارات', onTap: () => Navigator.of(context).push(MaterialPageRoute(builder: (_) => SettingsPage(store: store)))),
             ]),
+            if (store.isOwnerAccount) ...[
+              const SizedBox(height: 16),
+              const Padding(
+                padding: EdgeInsetsDirectional.only(start: 8, bottom: 8),
+                child: Align(
+                  alignment: AlignmentDirectional.centerStart,
+                  child: Text('التحكم الكامل', style: TextStyle(color: Color(0xFFFFD26B), fontSize: 15, fontWeight: FontWeight.w900)),
+                ),
+              ),
+              _ProfileMenuCard(children: [
+                _ProfileMenuTile(
+                  icon: Icons.admin_panel_settings_rounded,
+                  title: 'لوحة المدير',
+                  subtitle: 'إدارة المتجر والطلبات والمنتجات والعملاء',
+                  onTap: () async {
+                    store.ownerUnlocked = true;
+                    await Navigator.push(context, MaterialPageRoute(builder: (_) => AdminPage(store: store)));
+                    store.ownerUnlocked = false;
+                  },
+                ),
+              ]),
+            ],
             const SizedBox(height: 16),
             OutlinedButton.icon(
               style: OutlinedButton.styleFrom(foregroundColor: const Color(0xFFFF8A9B), side: BorderSide(color: const Color(0xFFFF8A9B).withOpacity(.5)), padding: const EdgeInsets.symmetric(vertical: 14)),
