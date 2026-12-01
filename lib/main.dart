@@ -1,8 +1,10 @@
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:crypto/crypto.dart' as crypto;
 import 'package:file_picker/file_picker.dart';
 import 'package:image_picker/image_picker.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -149,13 +151,122 @@ class DeviceRegistration {
       );
 }
 
+class LocalAccount {
+  const LocalAccount({
+    required this.id,
+    required this.name,
+    required this.username,
+    required this.email,
+    required this.passwordSalt,
+    required this.passwordDigest,
+    required this.createdAt,
+    this.avatarPath = '',
+  });
+
+  final String id;
+  final String name;
+  final String username;
+  final String email;
+  final String passwordSalt;
+  final String passwordDigest;
+  final DateTime createdAt;
+  final String avatarPath;
+
+  Map<String, dynamic> toJson() => {
+        'id': id,
+        'name': name,
+        'username': username,
+        'email': email,
+        'passwordSalt': passwordSalt,
+        'passwordDigest': passwordDigest,
+        'createdAt': createdAt.toIso8601String(),
+        'avatarPath': avatarPath,
+      };
+
+  factory LocalAccount.fromJson(Map<String, dynamic> json) => LocalAccount(
+        id: json['id'] as String,
+        name: json['name'] as String,
+        username: json['username'] as String,
+        email: json['email'] as String,
+        passwordSalt: json['passwordSalt'] as String,
+        passwordDigest: json['passwordDigest'] as String,
+        createdAt: DateTime.parse(json['createdAt'] as String),
+        avatarPath: json['avatarPath'] as String? ?? '',
+      );
+}
+
+class StoreNotification {
+  StoreNotification({required this.id, required this.message, required this.createdAt, this.read = false});
+  final String id;
+  final String message;
+  final DateTime createdAt;
+  bool read;
+
+  Map<String, dynamic> toJson() => {
+        'id': id,
+        'message': message,
+        'createdAt': createdAt.toIso8601String(),
+        'read': read,
+      };
+
+  factory StoreNotification.fromJson(Map<String, dynamic> json) => StoreNotification(
+        id: json['id'] as String,
+        message: json['message'] as String,
+        createdAt: DateTime.parse(json['createdAt'] as String),
+        read: json['read'] as bool? ?? false,
+      );
+}
+
+const _notificationChannel = MethodChannel('mostash_royal/notifications');
+
+Future<bool> requestSystemNotificationPermission() async {
+  try {
+    return await _notificationChannel.invokeMethod<bool>('requestPermission') ?? false;
+  } on PlatformException {
+    return false;
+  } on MissingPluginException {
+    return false;
+  }
+}
+
+Future<String> getSystemNotificationPermission() async {
+  try {
+    return await _notificationChannel.invokeMethod<String>('permissionStatus') ?? 'unavailable';
+  } on PlatformException {
+    return 'unavailable';
+  } on MissingPluginException {
+    return 'unavailable';
+  }
+}
+
+Future<void> openSystemNotificationSettings() async {
+  try {
+    await _notificationChannel.invokeMethod<void>('openSettings');
+  } on PlatformException {
+    // The platform may not expose system settings in this environment.
+  } on MissingPluginException {
+    // Not available outside the native iOS runner.
+  }
+}
+
+String _passwordDigest(String password, String salt) {
+  var bytes = crypto.sha256.convert(utf8.encode('$salt:$password')).bytes;
+  for (var round = 0; round < 10000; round++) {
+    bytes = crypto.sha256.convert([...bytes, ...utf8.encode('$salt:$round')]).bytes;
+  }
+  return bytes.map((byte) => byte.toRadixString(16).padLeft(2, '0')).join();
+}
+
 class LocalStore extends ChangeNotifier {
   late SharedPreferences _prefs;
   final products = <Product>[];
   final cart = <String, int>{};
   final favorites = <String>{};
   final orders = <OrderRecord>[];
-  final notifications = <String>[];
+  final notifications = <StoreNotification>[];
+  final accounts = <LocalAccount>[];
+  String? currentAccountId;
+  bool notificationPromptAnswered = false;
   final complaints = <Map<String, dynamic>>[];
   final devices = <DeviceRegistration>[];
   bool english = false;
@@ -166,6 +277,9 @@ class LocalStore extends ChangeNotifier {
     _prefs = await SharedPreferences.getInstance();
     english = _prefs.getBool('english') ?? false;
     dark = _prefs.getBool('dark') ?? true;
+    currentAccountId = _prefs.getString('currentAccountId');
+    notificationPromptAnswered = _prefs.getBool('notificationPromptAnswered') ?? false;
+    accounts.addAll((_prefs.getStringList('localAccounts') ?? []).map((e) => LocalAccount.fromJson(jsonDecode(e) as Map<String, dynamic>)));
     products
       ..clear()
       ..addAll((_prefs.getStringList('products') ?? [])
@@ -177,7 +291,21 @@ class LocalStore extends ChangeNotifier {
     favorites.addAll(_prefs.getStringList('favorites') ?? []);
     orders.addAll((_prefs.getStringList('orders') ?? []).map(
         (e) => OrderRecord.fromJson(jsonDecode(e) as Map<String, dynamic>)));
-    notifications.addAll(_prefs.getStringList('notifications') ?? []);
+    // Migrate legacy string notifications in-place; old entries are retained and start unread.
+    for (final raw in _prefs.getStringList('notifications') ?? <String>[]) {
+      dynamic decoded;
+      try { decoded = jsonDecode(raw); } catch (_) { decoded = raw; }
+      if (decoded is Map<String, dynamic> && decoded['id'] is String) {
+        notifications.add(StoreNotification.fromJson(decoded));
+      } else {
+        final message = decoded is String ? decoded : raw;
+        notifications.add(StoreNotification(
+          id: 'legacy-${notifications.length}-${message.hashCode}',
+          message: message,
+          createdAt: DateTime.now(),
+        ));
+      }
+    }
     complaints.addAll((_prefs.getStringList('complaints') ?? []).map((e) => Map<String, dynamic>.from(jsonDecode(e) as Map)));
     devices.addAll((_prefs.getStringList('devices') ?? []).map(
         (e) => DeviceRegistration.fromJson(jsonDecode(e) as Map<String, dynamic>)));
@@ -193,10 +321,101 @@ class LocalStore extends ChangeNotifier {
     await _prefs.setStringList('favorites', favorites.toList());
     await _prefs.setStringList(
         'orders', orders.map((o) => jsonEncode(o.toJson())).toList());
-    await _prefs.setStringList('notifications', notifications);
+    await _prefs.setStringList('notifications', notifications.map((n) => jsonEncode(n.toJson())).toList());
+    await _prefs.setStringList('localAccounts', accounts.map((a) => jsonEncode(a.toJson())).toList());
     await _prefs.setStringList('complaints', complaints.map(jsonEncode).toList());
     await _prefs.setStringList(
         'devices', devices.map((d) => jsonEncode(d.toJson())).toList());
+  }
+
+  LocalAccount? get currentAccount {
+    final id = currentAccountId;
+    if (id == null) return null;
+    for (final account in accounts) {
+      if (account.id == id) return account;
+    }
+    return null;
+  }
+
+  int get unreadNotificationCount => notifications.where((notification) => !notification.read).length;
+
+  Future<String?> registerLocalAccount({
+    required String name,
+    required String username,
+    required String email,
+    required String password,
+    String avatarPath = '',
+  }) async {
+    final cleanName = name.trim();
+    final cleanUsername = username.trim();
+    final cleanEmail = email.trim().toLowerCase();
+    if (cleanName.isEmpty || cleanUsername.isEmpty || !RegExp(r'^\S+@\S+\.\S+$').hasMatch(cleanEmail) || password.length < 8) {
+      return 'تحقق من الاسم واسم المستخدم والبريد وكلمة المرور (8 أحرف على الأقل).';
+    }
+    if (accounts.any((a) => a.email.toLowerCase() == cleanEmail)) return 'البريد مستخدم في حساب محلي على هذا الجهاز.';
+    if (accounts.any((a) => a.username.toLowerCase() == cleanUsername.toLowerCase())) return 'اسم المستخدم مستخدم بالفعل.';
+    final random = Random.secure();
+    final salt = List<int>.generate(16, (_) => random.nextInt(256)).map((b) => b.toRadixString(16).padLeft(2, '0')).join();
+    final account = LocalAccount(
+      id: 'local-${DateTime.now().microsecondsSinceEpoch}',
+      name: cleanName,
+      username: cleanUsername,
+      email: cleanEmail,
+      passwordSalt: salt,
+      passwordDigest: _passwordDigest(password, salt),
+      createdAt: DateTime.now(),
+      avatarPath: avatarPath,
+    );
+    accounts.add(account);
+    currentAccountId = account.id;
+    await _prefs.setString('currentAccountId', account.id);
+    await persist();
+    notifyListeners();
+    return null;
+  }
+
+  Future<String?> loginLocal(String emailOrUsername, String password) async {
+    final query = emailOrUsername.trim().toLowerCase();
+    LocalAccount? match;
+    for (final account in accounts) {
+      if (account.email.toLowerCase() == query || account.username.toLowerCase() == query) {
+        match = account;
+        break;
+      }
+    }
+    if (match == null || _passwordDigest(password, match.passwordSalt) != match.passwordDigest) {
+      return 'بيانات الدخول غير صحيحة.';
+    }
+    currentAccountId = match.id;
+    await _prefs.setString('currentAccountId', match.id);
+    notifyListeners();
+    return null;
+  }
+
+  Future<void> logoutLocal() async {
+    currentAccountId = null;
+    await _prefs.remove('currentAccountId');
+    notifyListeners();
+  }
+
+  Future<void> saveNotificationPromptChoice() async {
+    notificationPromptAnswered = true;
+    await _prefs.setBool('notificationPromptAnswered', true);
+    notifyListeners();
+  }
+
+  Future<void> markAllNotificationsRead() async {
+    for (final notification in notifications) {
+      notification.read = true;
+    }
+    await persist();
+    notifyListeners();
+  }
+
+  Future<void> markNotificationRead(StoreNotification notification) async {
+    notification.read = true;
+    await persist();
+    notifyListeners();
   }
 
   Future<void> addDevice(String name) async {
@@ -272,13 +491,19 @@ class LocalStore extends ChangeNotifier {
       .fold(0, (sum, order) => sum + order.total);
 
   void addNotification(String message) {
-    notifications.insert(0, message);
+    if (notifications.any((notification) => notification.message == message)) return;
+    notifications.insert(0, StoreNotification(
+      id: 'ntf-${DateTime.now().microsecondsSinceEpoch}',
+      message: message,
+      createdAt: DateTime.now(),
+    ));
+    if (notifications.length > 500) notifications.removeRange(500, notifications.length);
     persist();
     notifyListeners();
   }
 
-  Future<void> removeNotification(String message) async {
-    notifications.remove(message);
+  Future<void> removeNotification(StoreNotification notification) async {
+    notifications.removeWhere((item) => item.id == notification.id);
     await persist();
     notifyListeners();
   }
@@ -376,26 +601,192 @@ class SplashGate extends StatefulWidget {
 
 class _SplashGateState extends State<SplashGate> with SingleTickerProviderStateMixin {
   late final AnimationController controller = AnimationController(vsync: this, duration: const Duration(milliseconds: 900))..forward();
+  bool ready = false;
+
   @override
-  void initState() { super.initState(); Future<void>.delayed(const Duration(milliseconds: 1200), () { if (mounted) Navigator.of(context).pushReplacement(MaterialPageRoute(builder: (_) => HomeShell(store: widget.store))); }); }
+  void initState() {
+    super.initState();
+    _prepareFirstRun();
+  }
+
+  Future<void> _prepareFirstRun() async {
+    await Future<void>.delayed(const Duration(milliseconds: 800));
+    if (!mounted) return;
+    if (!widget.store.notificationPromptAnswered) {
+      final allow = await showDialog<bool>(
+        context: context,
+        barrierDismissible: false,
+        builder: (dialogContext) => AlertDialog(
+          title: const Text('فعّل إشعارات موستاش'),
+          content: const Text('ابقَ على اطلاع دائم بآخر تحديثات متجر موستاش، وحالة طلباتك وعمليات الشراء والعروض الحصرية والتنبيهات المهمة.'),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(dialogContext, false), child: const Text('عدم السماح')),
+            FilledButton(onPressed: () => Navigator.pop(dialogContext, true), child: const Text('سماح')),
+          ],
+        ),
+      );
+      if (allow == true) {
+        await requestSystemNotificationPermission();
+      }
+      await widget.store.saveNotificationPromptChoice();
+    }
+    if (mounted) setState(() => ready = true);
+  }
+
   @override
-  void dispose() { controller.dispose(); super.dispose(); }
+  void dispose() {
+    controller.dispose();
+    super.dispose();
+  }
+
   @override
-  Widget build(BuildContext context) => Scaffold(
-        body: Center(
-          child: FadeTransition(
-            opacity: controller,
-            child: const Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Text('♛', style: TextStyle(fontSize: 80, color: royalPurple)),
-                Text('MØSTAĦ', style: TextStyle(fontSize: 32, fontWeight: FontWeight.w900, letterSpacing: 4)),
-                Text('ROYAL ULTRA', style: TextStyle(color: royalPurple, letterSpacing: 3)),
-              ],
+  Widget build(BuildContext context) {
+    if (ready) {
+      return widget.store.currentAccount == null
+          ? AuthPortal(store: widget.store)
+          : HomeShell(store: widget.store);
+    }
+    return Scaffold(
+      body: Center(
+        child: FadeTransition(
+          opacity: controller,
+          child: const Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Text('♛', style: TextStyle(fontSize: 80, color: royalPurple)),
+              Text('MØSTAĦ', style: TextStyle(fontSize: 32, fontWeight: FontWeight.w900, letterSpacing: 4)),
+              Text('ROYAL ULTRA', style: TextStyle(color: royalPurple, letterSpacing: 3)),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class AuthPortal extends StatefulWidget {
+  const AuthPortal({super.key, required this.store});
+  final LocalStore store;
+  @override
+  State<AuthPortal> createState() => _AuthPortalState();
+}
+
+class _AuthPortalState extends State<AuthPortal> {
+  bool registerMode = false;
+  bool busy = false;
+  String avatarPath = '';
+  final name = TextEditingController();
+  final username = TextEditingController();
+  final email = TextEditingController();
+  final password = TextEditingController();
+  final confirmation = TextEditingController();
+
+  @override
+  void dispose() {
+    name.dispose();
+    username.dispose();
+    email.dispose();
+    password.dispose();
+    confirmation.dispose();
+    super.dispose();
+  }
+
+  Future<void> _submit() async {
+    if (busy) return;
+    if (registerMode && password.text != confirmation.text) {
+      _message('كلمتا المرور غير متطابقتين.');
+      return;
+    }
+    setState(() => busy = true);
+    String? error;
+    if (registerMode) {
+      error = await widget.store.registerLocalAccount(
+        name: name.text,
+        username: username.text,
+        email: email.text,
+        password: password.text,
+        avatarPath: avatarPath,
+      );
+    } else {
+      error = await widget.store.loginLocal(email.text, password.text);
+    }
+    if (!mounted) return;
+    setState(() => busy = false);
+    if (error != null) {
+      _message(error);
+    } else {
+      _message(registerMode ? 'تم إنشاء الحساب المحلي بنجاح.' : 'تم تسجيل الدخول.');
+    }
+  }
+
+  void _message(String text) => ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(text)));
+
+  @override
+  Widget build(BuildContext context) => Directionality(
+    textDirection: TextDirection.rtl,
+    child: Scaffold(
+      body: SafeArea(
+        child: Center(
+          child: SingleChildScrollView(
+            padding: const EdgeInsets.all(24),
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 460),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  const Text('♛', style: TextStyle(fontSize: 68, color: Color(0xFFFFC857))),
+                  const Text('MØSTAĦ', style: TextStyle(fontSize: 32, fontWeight: FontWeight.w900, letterSpacing: 3)),
+                  const Text('ROYAL ULTRA', style: TextStyle(color: royalPurple, letterSpacing: 3)),
+                  const SizedBox(height: 24),
+                  GlassCard(
+                    child: Padding(
+                      padding: const EdgeInsets.all(20),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: [
+                          Text(registerMode ? 'إنشاء حساب محلي' : 'تسجيل الدخول', style: Theme.of(context).textTheme.headlineSmall?.copyWith(fontWeight: FontWeight.bold)),
+                          const SizedBox(height: 8),
+                          const Text('حساب تجريبي يُحفظ على هذا الجهاز فقط. لا تستخدم كلمة مرور حساب حقيقي.'),
+                          const SizedBox(height: 16),
+                          if (registerMode) ...[
+                            TextField(controller: name, textInputAction: TextInputAction.next, decoration: const InputDecoration(labelText: 'الاسم الكامل')),
+                            TextField(controller: username, textInputAction: TextInputAction.next, decoration: const InputDecoration(labelText: 'اسم المستخدم')),
+                          ],
+                          TextField(controller: email, keyboardType: TextInputType.emailAddress, textInputAction: TextInputAction.next, decoration: InputDecoration(labelText: registerMode ? 'البريد الإلكتروني' : 'البريد الإلكتروني أو اسم المستخدم')),
+                          TextField(controller: password, obscureText: true, textInputAction: registerMode ? TextInputAction.next : TextInputAction.done, onSubmitted: (_) { if (!registerMode) _submit(); }, decoration: const InputDecoration(labelText: 'كلمة المرور')),
+                          if (registerMode) ...[
+                            TextField(controller: confirmation, obscureText: true, decoration: const InputDecoration(labelText: 'تأكيد كلمة المرور')),
+                            const SizedBox(height: 10),
+                            OutlinedButton.icon(
+                              onPressed: () async {
+                                final image = await ImagePicker().pickImage(source: ImageSource.gallery, imageQuality: 85);
+                                if (image != null && mounted) setState(() => avatarPath = image.path);
+                              },
+                              icon: const Icon(Icons.account_circle_outlined),
+                              label: Text(avatarPath.isEmpty ? 'اختيار صورة الحساب (اختياري)' : 'تم اختيار صورة الحساب'),
+                            ),
+                          ],
+                          const SizedBox(height: 18),
+                          FilledButton(
+                            onPressed: busy ? null : _submit,
+                            child: busy ? const SizedBox(height: 20, width: 20, child: CircularProgressIndicator(strokeWidth: 2)) : Text(registerMode ? 'إنشاء الحساب' : 'دخول'),
+                          ),
+                          TextButton(
+                            onPressed: busy ? null : () => setState(() => registerMode = !registerMode),
+                            child: Text(registerMode ? 'لديك حساب؟ تسجيل الدخول' : 'إنشاء حساب جديد'),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ],
+              ),
             ),
           ),
         ),
-      );
+      ),
+    ),
+  );
 }
 
 class HomeShell extends StatefulWidget {
@@ -636,7 +1027,7 @@ class _ReferenceHeader extends StatelessWidget {
             onLongPress: onOwnerGate,
             child: IconButton(
               onPressed: () => Navigator.of(context).push(MaterialPageRoute(builder: (_) => NotificationsPage(store: store))),
-              icon: Badge(label: Text('${store.notifications.length}'), child: const Icon(Icons.notifications_rounded, color: Color(0xFFD7B0FF), size: 27)),
+              icon: Badge(label: store.unreadNotificationCount == 0 ? null : Text('${store.unreadNotificationCount}'), child: const Icon(Icons.notifications_rounded, color: Color(0xFFD7B0FF), size: 27)),
             ),
           ),
           IconButton(
@@ -1223,7 +1614,7 @@ class _OrderReviewPageState extends State<OrderReviewPage> {
           onPressed: items.isEmpty || receiptPath.isEmpty ? null : () async {
             final order = await store.placeOrder(receiptPath: receiptPath);
             if (order != null && context.mounted) {
-              await Navigator.of(context).pushReplacement(MaterialPageRoute(builder: (_) => OrderDetailPage(order: order)));
+              await Navigator.of(context).pushReplacement(MaterialPageRoute(builder: (_) => OrderDetailPage(order: order, store: store)));
             }
           },
           icon: const Icon(Icons.check_circle_outline),
@@ -1235,19 +1626,31 @@ class _OrderReviewPageState extends State<OrderReviewPage> {
 }
 
 class OrderDetailPage extends StatelessWidget {
-  const OrderDetailPage({super.key, required this.order});
+  const OrderDetailPage({super.key, required this.order, required this.store});
   final OrderRecord order;
+  final LocalStore store;
   @override
-  Widget build(BuildContext context) => Scaffold(
-    appBar: AppBar(title: const Text('تفاصيل الطلب')),
-    body: ListView(padding: const EdgeInsets.all(20), children: [
+  Widget build(BuildContext context) => AnimatedBuilder(
+    animation: store,
+    builder: (context, _) => Scaffold(
+      appBar: AppBar(title: const Text('تفاصيل الطلب')),
+      body: ListView(padding: const EdgeInsets.all(20), children: [
       GlassCard(child: ListTile(leading: const Icon(Icons.receipt_long, color: royalPurple), title: Text(order.id), subtitle: Text('${order.total.toStringAsFixed(2)} ر.س • ${order.status}'))),
       const SizedBox(height: 16),
       const Text('مراحل الطلب', style: TextStyle(fontSize: 20, fontWeight: FontWeight.bold)),
-      for (final stage in ['تم إنشاء الطلب', 'بانتظار الدفع', 'قيد المراجعة', 'مكتمل']) ListTile(leading: Icon(Icons.check_circle, color: stage == 'بانتظار الدفع' ? royalPurple : Colors.white38), title: Text(stage), dense: true),
-      const SizedBox(height: 12),
-      const Text('سيظهر تحديث كل مرحلة في الإشعارات وحسابك.'),
-    ]),
+      for (final stage in ['بانتظار الدفع', 'قيد المراجعة', 'مقبول', 'جاهز للتسليم', 'مكتمل', 'مرفوض'])
+        ListTile(
+          leading: Icon(order.status == stage ? Icons.radio_button_checked : Icons.radio_button_unchecked, color: order.status == stage ? royalPurple : Colors.white38),
+          title: Text(stage), dense: true,
+        ),
+        if (order.status == 'مرفوض' && order.rejectionReason.isNotEmpty) Text('سبب الرفض: ${order.rejectionReason}'),
+        const SizedBox(height: 12),
+        if (order.status == 'مقبول' || order.status == 'جاهز للتسليم' || order.status == 'مكتمل')
+          const GlassCard(child: Text('تم قبول الطلب. راجع تفاصيل التسليم أو تواصل مع الدعم لاستلام المنتج.'))
+        else
+          const Text('لا يتاح استلام المنتج قبل مراجعة التحويل البنكي وقبول الطلب.'),
+      ]),
+    ),
   );
 }
 
@@ -1273,7 +1676,9 @@ class OrdersPage extends StatelessWidget {
                               subtitle: Text(
                                   '${order.items.length} منتجات • ${order.createdAt.day}/${order.createdAt.month}/${order.createdAt.year}'),
                               trailing: Text(
-                                  '${order.total.toStringAsFixed(2)} ر.س')));
+                                  '${order.total.toStringAsFixed(2)} ر.س'),
+                              onTap: () => Navigator.of(context).push(MaterialPageRoute(
+                                  builder: (_) => OrderDetailPage(order: order, store: store))));
                     },
                   )),
       ]);
@@ -1283,14 +1688,39 @@ class NotificationsPage extends StatelessWidget {
   const NotificationsPage({super.key, required this.store});
   final LocalStore store;
   @override
-  Widget build(BuildContext context) => Scaffold(
-    appBar: AppBar(title: const Text('الإشعارات')),
-    body: store.notifications.isEmpty
-        ? const Center(child: Text('لا توجد إشعارات'))
-        : ListView.builder(
-            padding: const EdgeInsets.all(20),
-            itemCount: store.notifications.length,
-            itemBuilder: (_, index) { final message = store.notifications[index]; return Card(child: ListTile(leading: const Icon(Icons.notifications_active, color: royalPurple), title: Text(message), trailing: IconButton(icon: const Icon(Icons.delete_outline), onPressed: () => store.removeNotification(message)))); }),
+  Widget build(BuildContext context) => AnimatedBuilder(
+    animation: store,
+    builder: (context, _) => Scaffold(
+      appBar: AppBar(
+        title: const Text('الإشعارات'),
+        actions: [
+          if (store.unreadNotificationCount > 0)
+            TextButton(onPressed: store.markAllNotificationsRead, child: const Text('تحديد الكل كمقروء')),
+        ],
+      ),
+      body: store.notifications.isEmpty
+          ? const Center(child: Text('لا توجد إشعارات'))
+          : ListView.builder(
+              padding: const EdgeInsets.all(20),
+              itemCount: store.notifications.length,
+              itemBuilder: (_, index) {
+                final notification = store.notifications[index];
+                return Card(
+                  color: notification.read ? null : const Color(0xFF21182F),
+                  child: ListTile(
+                    leading: Icon(notification.read ? Icons.notifications_none : Icons.notifications_active, color: royalPurple),
+                    title: Text(notification.message),
+                    subtitle: Text('${notification.createdAt.day}/${notification.createdAt.month}/${notification.createdAt.year}'),
+                    onTap: () => store.markNotificationRead(notification),
+                    trailing: IconButton(
+                      icon: const Icon(Icons.delete_outline),
+                      onPressed: () => store.removeNotification(notification),
+                    ),
+                  ),
+                );
+              },
+            ),
+    ),
   );
 }
 
@@ -1302,11 +1732,19 @@ class ProfilePage extends StatelessWidget {
       ListView(padding: const EdgeInsets.all(20), children: [
         const ShellHeader(title: 'حسابي'),
         GlassCard(
-            child: const ListTile(
+            child: ListTile(
                 leading: CircleAvatar(
-                    backgroundColor: royalPurple, child: Text('M')),
-                title: Text('مطور موستاش'),
-                subtitle: Text('MØSTAĦ • حساب محلي'))),
+                  backgroundColor: royalPurple,
+                  backgroundImage: (store.currentAccount?.avatarPath.isNotEmpty ?? false)
+                      ? FileImage(File(store.currentAccount!.avatarPath))
+                      : null,
+                  child: (store.currentAccount?.avatarPath.isNotEmpty ?? false)
+                      ? null
+                      : Text((store.currentAccount?.name.isNotEmpty ?? false) ? store.currentAccount!.name.substring(0, 1) : '?'),
+                ),
+                title: Text(store.currentAccount?.name ?? 'حساب محلي'),
+                subtitle: Text('@${store.currentAccount?.username ?? ''} • ${store.currentAccount?.email ?? ''}'),
+            )),
         const SizedBox(height: 18),
         SwitchListTile(
             title: const Text('الوضع الداكن'),
@@ -1324,11 +1762,36 @@ class ProfilePage extends StatelessWidget {
             onTap: () => Navigator.of(context).push(MaterialPageRoute(
                 builder: (_) => OrdersPage(store: store)))),
         ListTile(
+            leading: const Icon(Icons.notifications_active_outlined, color: royalPurple),
+            title: const Text('إعدادات الإشعارات'),
+            subtitle: const Text('إدارة إذن إشعارات iPhone'),
+            onTap: () async {
+              final permission = await getSystemNotificationPermission();
+              if (permission == 'authorized' || permission == 'provisional') {
+                if (context.mounted) ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('الإشعارات مسموح بها في إعدادات iPhone.')));
+              } else if (permission == 'denied') {
+                await openSystemNotificationSettings();
+              } else {
+                final granted = await requestSystemNotificationPermission();
+                if (context.mounted && granted) ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('أكد iPhone السماح بالإشعارات.')));
+              }
+            },
+        ),
+        ListTile(
             leading: const Icon(Icons.support_agent, color: royalPurple),
             title: const Text('إرسال شكوى للمالك'),
             subtitle: const Text('إرسال ومتابعة حالة الشكوى'),
             onTap: () => Navigator.of(context).push(MaterialPageRoute(
                 builder: (_) => ComplaintPage(store: store)))),
+        const SizedBox(height: 12),
+        OutlinedButton.icon(
+          onPressed: () async {
+            await store.logoutLocal();
+            if (context.mounted) ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('تم تسجيل الخروج من الحساب المحلي.')));
+          },
+          icon: const Icon(Icons.logout),
+          label: const Text('تسجيل الخروج'),
+        ),
       ]);
 }
 

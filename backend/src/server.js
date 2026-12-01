@@ -324,6 +324,22 @@ app.patch('/api/owner/complaints/:id', (req,res)=>{
   audit(req.user, 'complaint.update', 'complaint', complaint.id, { status });
   res.json({ complaint: db.prepare('SELECT id,title,content,image_type,status,owner_reply,created_at,updated_at FROM complaints WHERE id=?').get(complaint.id) });
 });
-app.get('/api/notifications', auth, (req,res)=>res.json({notifications:db.prepare('SELECT * FROM notifications WHERE user_id=? ORDER BY created_at DESC').all(req.user.id)}));
+app.get('/api/notifications', auth, (req, res) => {
+  const notifications = db.prepare('SELECT * FROM notifications WHERE user_id=? ORDER BY created_at DESC').all(req.user.id);
+  const unreadCount = db.prepare('SELECT COUNT(*) AS count FROM notifications WHERE user_id=? AND read_at IS NULL').get(req.user.id).count;
+  res.json({ notifications, unreadCount });
+});
+app.patch('/api/notifications/read-all', auth, (req, res) => {
+  const result = db.prepare('UPDATE notifications SET read_at=? WHERE user_id=? AND read_at IS NULL').run(now(), req.user.id);
+  const unreadCount = db.prepare('SELECT COUNT(*) AS count FROM notifications WHERE user_id=? AND read_at IS NULL').get(req.user.id).count;
+  res.json({ ok: true, markedRead: result.changes, unreadCount });
+});
+app.patch('/api/notifications/:id/read', auth, (req, res) => {
+  const notification = db.prepare('SELECT id FROM notifications WHERE id=? AND user_id=?').get(req.params.id, req.user.id);
+  if (!notification) return res.sendStatus(404);
+  db.prepare('UPDATE notifications SET read_at=COALESCE(read_at,?) WHERE id=? AND user_id=?').run(now(), notification.id, req.user.id);
+  const unreadCount = db.prepare('SELECT COUNT(*) AS count FROM notifications WHERE user_id=? AND read_at IS NULL').get(req.user.id).count;
+  res.json({ ok: true, unreadCount });
+});
 
 if (process.env.NODE_ENV !== 'test') app.listen(Number(process.env.PORT || 8080), () => console.log('MOSTASH backend listening on port', process.env.PORT || 8080));

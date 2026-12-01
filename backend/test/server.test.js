@@ -118,3 +118,43 @@ test('complaints are scoped to the customer and owner can update status', async 
   assert.equal(ownerUpdate.status, 200);
   assert.equal(ownerUpdate.body.complaint.status, 'resolved');
 });
+
+test('notification counts and read actions are persistent and user-scoped', async () => {
+  const timestamp = new Date().toISOString();
+  const token = 'notification-customer-token';
+  const otherToken = 'notification-other-token';
+  for (const [userId, googleSub, email, tokenValue] of [
+    ['usr_notification_customer', 'google-notification-customer', 'notifications@example.test', token],
+    ['usr_notification_other', 'google-notification-other', 'other-notifications@example.test', otherToken],
+  ]) {
+    db.prepare('INSERT INTO users (id,google_sub,email,name,role,created_at,updated_at) VALUES (?,?,?,?,?,?,?)')
+      .run(userId, googleSub, email, 'Notification User', 'customer', timestamp, timestamp);
+    db.prepare('INSERT INTO sessions (id,user_id,token_hash,expires_at,created_at) VALUES (?,?,?,?,?)')
+      .run(`ses_${userId}`, userId, crypto.createHash('sha256').update(tokenValue).digest('hex'), new Date(Date.now() + 3600000).toISOString(), timestamp);
+  }
+  db.prepare('INSERT INTO notifications (id,user_id,message,created_at) VALUES (?,?,?,?)')
+    .run('ntf_notification_one', 'usr_notification_customer', 'تم قبول الطلب', timestamp);
+  db.prepare('INSERT INTO notifications (id,user_id,message,created_at) VALUES (?,?,?,?)')
+    .run('ntf_notification_two', 'usr_notification_customer', 'تم استلام إيصال الدفع', timestamp);
+  db.prepare('INSERT INTO notifications (id,user_id,message,created_at) VALUES (?,?,?,?)')
+    .run('ntf_notification_other', 'usr_notification_other', 'خاص بمستخدم آخر', timestamp);
+
+  const listed = await request(app).get('/api/notifications').set('Authorization', `Bearer ${token}`);
+  assert.equal(listed.status, 200);
+  assert.equal(listed.body.unreadCount, 2);
+  assert.equal(listed.body.notifications.length, 2);
+
+  const denied = await request(app).patch('/api/notifications/ntf_notification_other/read').set('Authorization', `Bearer ${token}`);
+  assert.equal(denied.status, 404);
+
+  const readOne = await request(app).patch('/api/notifications/ntf_notification_one/read').set('Authorization', `Bearer ${token}`);
+  assert.equal(readOne.status, 200);
+  assert.equal(readOne.body.unreadCount, 1);
+
+  const read = await request(app).patch('/api/notifications/read-all').set('Authorization', `Bearer ${token}`);
+  assert.equal(read.status, 200);
+  assert.equal(read.body.unreadCount, 0);
+  assert.equal(db.prepare('SELECT read_at FROM notifications WHERE id=?').get('ntf_notification_one').read_at != null, true);
+  assert.equal(db.prepare('SELECT read_at FROM notifications WHERE id=?').get('ntf_notification_two').read_at != null, true);
+  assert.equal(db.prepare('SELECT read_at FROM notifications WHERE id=?').get('ntf_notification_other').read_at, null);
+});
