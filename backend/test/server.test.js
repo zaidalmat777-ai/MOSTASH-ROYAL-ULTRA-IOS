@@ -25,19 +25,21 @@ test('google authentication refuses to pretend when OAuth is not configured', as
 });
 
 test('local registration and login use a hashed password and persistent session', async () => {
-  const registered = await request(app).post('/api/auth/register').send({ name: 'Local User', email: 'local@example.test', password: 'strong-pass-123' });
+  const registered = await request(app).post('/api/auth/register').send({ name: 'Local User', email: 'local@example.test', password: 'strong-pass-123', termsAccepted: true });
   assert.equal(registered.status, 201);
   assert.match(registered.body.token, /^\S+$/);
   const credential = db.prepare('SELECT password_hash FROM local_credentials WHERE user_id=?').get(registered.body.user.id);
   assert.match(credential.password_hash, /^[^:]+:[a-f0-9]{128}$/);
   assert.notEqual(credential.password_hash, 'strong-pass-123');
-  const wrong = await request(app).post('/api/auth/login').send({ email: 'local@example.test', password: 'wrong-pass' });
+  const wrong = await request(app).post('/api/auth/login').send({ email: 'local@example.test', password: 'wrong-pass', termsAccepted: true });
   assert.equal(wrong.status, 401);
-  const login = await request(app).post('/api/auth/login').send({ email: 'local@example.test', password: 'strong-pass-123' });
+  const login = await request(app).post('/api/auth/login').send({ email: 'local@example.test', password: 'strong-pass-123', termsAccepted: true });
   assert.equal(login.status, 200);
   const me = await request(app).get('/api/me').set('Authorization', `Bearer ${login.body.token}`);
   assert.equal(me.status, 200);
   assert.equal(me.body.user.email, 'local@example.test');
+  assert.equal(db.prepare('SELECT COUNT(*) count FROM terms_acceptances WHERE user_id=?').get(registered.body.user.id).count >= 2, true);
+  assert.equal(db.prepare("SELECT COUNT(*) count FROM login_audit WHERE user_id=? AND outcome='success'").get(registered.body.user.id).count >= 2, true);
 });
 
 test('owner endpoints require a session', async () => {

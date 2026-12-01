@@ -17,6 +17,7 @@ const MEDIA_DIR = path.join(DATA_DIR, 'product-media');
 fs.mkdirSync(RECEIPT_DIR, { recursive: true });
 fs.mkdirSync(ARTIFACT_DIR, { recursive: true });
 fs.mkdirSync(MEDIA_DIR, { recursive: true });
+const rateBuckets = new Map();
 export const db = new Database(path.join(DATA_DIR, 'mostash.sqlite'));
 db.pragma('foreign_keys = ON');
 for (const migration of fs.readdirSync(path.join(ROOT, 'migrations')).filter((name) => name.endsWith('.sql')).sort()) {
@@ -29,8 +30,16 @@ for (const migration of fs.readdirSync(path.join(ROOT, 'migrations')).filter((na
   }
 }
 const now = () => new Date().toISOString();
+const TERMS_VERSION = process.env.MOSTASH_TERMS_VERSION || '2026-12-01';
 const id = (prefix) => `${prefix}_${crypto.randomUUID()}`;
 const hash = (value) => crypto.createHash('sha256').update(value).digest('hex');
+function requestHash(req, header) { return hash(String(req.get(header) || req.ip || '')); }
+function acceptTerms(userId, req) {
+  db.prepare('INSERT INTO terms_acceptances (id,user_id,terms_version,accepted_at,ip_hash,user_agent_hash) VALUES (?,?,?,?,?,?)').run(id('terms'), userId, TERMS_VERSION, now(), requestHash(req, 'x-forwarded-for'), requestHash(req, 'user-agent'));
+}
+function auditLogin(req, userId, identifier, method, outcome) {
+  db.prepare('INSERT INTO login_audit (user_id,identifier,method,outcome,ip_hash,user_agent_hash,created_at) VALUES (?,?,?,?,?,?,?)').run(userId || null, String(identifier || '').slice(0, 200), method, outcome, requestHash(req, 'x-forwarded-for'), requestHash(req, 'user-agent'), now());
+}
 function passwordHash(password, salt = crypto.randomBytes(16).toString('hex')) {
   return `${salt}:${crypto.scryptSync(password, salt, 64).toString('hex')}`;
 }
@@ -76,9 +85,21 @@ function auth(req, res, next) {
   if (!raw) return res.status(401).json({ error: 'authentication_required' });
   const row = db.prepare(`SELECT u.* FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.token_hash=? AND s.expires_at>?`).get(hash(raw), now());
   if (!row) return res.status(401).json({ error: 'invalid_or_expired_session' });
+  const access = db.prepare('SELECT blocked,blocked_reason FROM user_access WHERE user_id=?').get(row.id);
+  if (access?.blocked) return res.status(403).json({ error: 'account_blocked', reason: access.blocked_reason });
   req.user = row; next();
 }
 function owner(req, res, next) { if (req.user?.role !== 'owner') return res.status(403).json({ error: 'owner_only' }); next(); }
+function rateLimit(limit = 120, windowMs = 60000) {
+  return (req, res, next) => {
+    const key = `${req.ip}:${req.path}`;
+    const current = rateBuckets.get(key) || { count: 0, reset: Date.now() + windowMs };
+    if (Date.now() > current.reset) { current.count = 0; current.reset = Date.now() + windowMs; }
+    current.count += 1; rateBuckets.set(key, current);
+    if (current.count > limit) return res.status(429).json({ error: 'rate_limit_exceeded', retryAfterSeconds: Math.ceil((current.reset - Date.now()) / 1000) });
+    next();
+  };
+}
 function publicProduct(row) { return { ...row, published: Boolean(row.published), offer: Boolean(row.offer) }; }
 function artifactView(row) { return row ? { id: row.id, original_name: row.original_name, size_bytes: row.size_bytes, sha256: row.sha256, bundle_id: row.bundle_id, version: row.version, signing_status: row.signing_status, created_at: row.created_at, updated_at: row.updated_at } : null; }
 function mediaView(row) { return row ? { id: row.id, product_id: row.product_id, media_type: row.media_type, original_name: row.original_name, mime_type: row.mime_type, size_bytes: row.size_bytes, sha256: row.sha256, created_at: row.created_at } : null; }
@@ -110,6 +131,7 @@ export const app = express();
 app.use(helmet());
 app.use(cors({ origin: process.env.CORS_ORIGIN?.split(',') || false }));
 app.use(express.json({ limit: '1mb' }));
+app.use('/api/auth', rateLimit(30, 60000));
 app.get('/health', (_, res) => res.json({ ok: true, database: 'sqlite', time: now() }));
 app.get('/api/device-profile', (_, res) => {
   const profile = path.resolve(ROOT, '..', 'MOSTASH_DEVICE_PROFILE.mobileconfig');
@@ -138,21 +160,25 @@ app.post('/api/auth/register', (req, res) => {
   const email = String(req.body?.email || '').trim().toLowerCase();
   const password = String(req.body?.password || '');
   const name = String(req.body?.name || email.split('@')[0] || '').trim();
+  if (req.body?.termsAccepted !== true) return res.status(400).json({ error: 'terms_acceptance_required', termsVersion: TERMS_VERSION });
   if (!/^\S+@\S+\.\S+$/.test(email) || password.length < 8 || !name) return res.status(400).json({ error: 'valid_name_email_and_password_required' });
   if (db.prepare('SELECT id FROM users WHERE email=?').get(email)) return res.status(409).json({ error: 'email_already_registered' });
   const userId = id('usr'); const timestamp = now();
   db.prepare('INSERT INTO users (id,google_sub,email,name,role,created_at,updated_at) VALUES (?,?,?,?,?,?,?)').run(userId, `local:${email}`, email, name.slice(0, 120), 'customer', timestamp, timestamp);
   db.prepare('INSERT INTO local_credentials (user_id,password_hash,created_at,updated_at) VALUES (?,?,?,?)').run(userId, passwordHash(password), timestamp, timestamp);
-  res.status(201).json({ token: issueSession(userId), user: db.prepare('SELECT id,email,name,role,created_at FROM users WHERE id=?').get(userId) });
+  acceptTerms(userId, req); auditLogin(req, userId, email, 'local_password', 'success');
+  res.status(201).json({ token: issueSession(userId), user: db.prepare('SELECT id,email,name,role,created_at FROM users WHERE id=?').get(userId), termsVersion: TERMS_VERSION });
 });
 app.post('/api/auth/login', (req, res) => {
   const email = String(req.body?.email || '').trim().toLowerCase();
   const password = String(req.body?.password || '');
+  if (req.body?.termsAccepted !== true) return res.status(400).json({ error: 'terms_acceptance_required', termsVersion: TERMS_VERSION });
   const user = db.prepare('SELECT u.*,c.password_hash FROM users u JOIN local_credentials c ON c.user_id=u.id WHERE u.email=?').get(email);
-  if (!user || !passwordMatches(password, user.password_hash)) return res.status(401).json({ error: 'invalid_email_or_password' });
-  res.json({ token: issueSession(user.id), user: { id: user.id, email: user.email, name: user.name, role: user.role, created_at: user.created_at } });
+  if (!user || !passwordMatches(password, user.password_hash)) { auditLogin(req, null, email, 'local_password', 'failure'); return res.status(401).json({ error: 'invalid_email_or_password' }); }
+  acceptTerms(user.id, req); auditLogin(req, user.id, email, 'local_password', 'success');
+  res.json({ token: issueSession(user.id), user: { id: user.id, email: user.email, name: user.name, role: user.role, created_at: user.created_at }, termsVersion: TERMS_VERSION });
 });
-app.post('/api/auth/logout', auth, (req, res) => { const raw = req.get('authorization').replace(/^Bearer\s+/i, ''); db.prepare('DELETE FROM sessions WHERE token_hash=?').run(hash(raw)); res.status(204).end(); });
+app.post('/api/auth/logout', auth, (req, res) => { const raw = req.get('authorization').replace(/^Bearer\s+/i, ''); db.prepare('DELETE FROM sessions WHERE token_hash=?').run(hash(raw)); auditLogin(req, req.user.id, req.user.email, 'session', 'logout'); res.status(204).end(); });
 app.get('/api/me', auth, (req, res) => res.json({ user: req.user }));
 app.get('/api/products', (req, res) => {
   const rows = db.prepare(`SELECT p.*, c.name category, a.id ipa_artifact_id, a.signing_status ipa_signing_status, a.bundle_id ipa_bundle_id, a.version ipa_version FROM products p LEFT JOIN categories c ON c.id=p.category_id LEFT JOIN product_artifacts a ON a.product_id=p.id WHERE p.published=1 AND (c.published IS NULL OR c.published=1) ORDER BY p.created_at DESC`).all();
@@ -160,6 +186,27 @@ app.get('/api/products', (req, res) => {
 });
 app.get('/api/categories', (_, res) => res.json({ categories: db.prepare('SELECT * FROM categories WHERE published=1 ORDER BY name').all() }));
 app.get('/api/payment-info', (_, res) => res.json({ paymentMethod: 'bank_transfer', bank: transferSettings() }));
+app.get('/api/carousel', (_, res) => res.json({ slides: db.prepare(`SELECT id,title,subtitle,image_path,link_product_id,sort_order FROM carousel_slides WHERE published=1 ORDER BY sort_order,id`).all() }));
+app.get('/api/products/:id/reviews', (req, res) => {
+  const reviews = db.prepare(`SELECT r.id,r.product_id,r.rating,r.review,r.created_at,u.name author_name
+    FROM product_reviews r JOIN users u ON u.id=r.user_id
+    WHERE r.product_id=? AND r.status='published' ORDER BY r.created_at DESC`).all(req.params.id);
+  const summary = db.prepare(`SELECT COUNT(*) count,COALESCE(AVG(rating),0) average FROM product_reviews WHERE product_id=? AND status='published'`).get(req.params.id);
+  res.json({ reviews, summary: { count: summary.count, average: Number(summary.average) } });
+});
+app.post('/api/products/:id/reviews', auth, (req, res) => {
+  const product = db.prepare('SELECT id FROM products WHERE id=? AND published=1').get(req.params.id);
+  const rating = Number(req.body?.rating);
+  const review = String(req.body?.review || '').trim();
+  if (!product || !Number.isInteger(rating) || rating < 1 || rating > 5 || review.length > 2000) return res.status(400).json({ error: 'valid_product_rating_and_review_required' });
+  if (!canReceiveProduct(req.user, product.id)) return res.status(403).json({ error: 'purchase_required_to_review' });
+  const timestamp = now();
+  db.prepare(`INSERT INTO product_reviews (id,product_id,user_id,rating,review,status,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?)
+    ON CONFLICT(product_id,user_id) DO UPDATE SET rating=excluded.rating,review=excluded.review,status='published',updated_at=excluded.updated_at`)
+    .run(id('rev'), product.id, req.user.id, rating, review, 'published', timestamp, timestamp);
+  audit(req.user, 'product.review.upsert', 'product', product.id, { rating });
+  res.status(201).json({ ok: true });
+});
 app.get('/api/products/:id/media', (req, res) => res.json({ media: db.prepare('SELECT id,product_id,media_type,original_name,mime_type,size_bytes,sha256,created_at FROM product_media WHERE product_id=? ORDER BY created_at').all(req.params.id) }));
 app.get('/api/products/:id/media/:mediaId', (req, res) => {
   const media = db.prepare('SELECT m.*,p.published FROM product_media m JOIN products p ON p.id=m.product_id WHERE m.id=? AND m.product_id=?').get(req.params.mediaId, req.params.id);
@@ -293,6 +340,29 @@ app.get('/api/complaints/:id', auth, (req, res) => {
 });
 
 app.use('/api/owner', auth, owner);
+app.get('/api/owner/stats', (req, res) => {
+  const sales = db.prepare("SELECT COALESCE(SUM(total),0) total,COUNT(*) count FROM orders WHERE status IN ('accepted','completed')").get();
+  const customers = db.prepare("SELECT COUNT(*) count FROM users WHERE role='customer'").get();
+  const pending = db.prepare("SELECT COUNT(*) count FROM orders WHERE status IN ('pending_payment','under_review')").get();
+  const products = db.prepare('SELECT COUNT(*) count FROM products').get();
+  const byStatus = db.prepare('SELECT status,COUNT(*) count FROM orders GROUP BY status').all();
+  res.json({ sales: { total: Number(sales.total), orders: sales.count }, customers: customers.count, pendingOrders: pending.count, products: products.count, ordersByStatus: byStatus });
+});
+app.get('/api/owner/login-audit', (req, res) => res.json({ entries: db.prepare(`SELECT l.id,l.user_id,l.identifier,l.method,l.outcome,l.created_at,u.name,u.email FROM login_audit l LEFT JOIN users u ON u.id=l.user_id ORDER BY l.created_at DESC LIMIT 500`).all() }));
+app.get('/api/owner/carousel', (req, res) => res.json({ slides: db.prepare('SELECT * FROM carousel_slides ORDER BY sort_order,id').all() }));
+app.post('/api/owner/carousel', (req, res) => {
+  const b = req.body || {}; const imagePath = String(b.imagePath || '').trim();
+  if (!imagePath) return res.status(400).json({ error: 'image_path_required' });
+  const slideId = id('slide'); const timestamp = now();
+  db.prepare('INSERT INTO carousel_slides (id,title,subtitle,image_path,link_product_id,sort_order,published,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?)').run(slideId, String(b.title || '').slice(0, 200), String(b.subtitle || '').slice(0, 500), imagePath, b.linkProductId || null, Number.isInteger(b.sortOrder) ? b.sortOrder : 0, b.published === false ? 0 : 1, timestamp, timestamp);
+  audit(req.user, 'carousel.create', 'carousel_slide', slideId); res.status(201).json({ slide: db.prepare('SELECT * FROM carousel_slides WHERE id=?').get(slideId) });
+});
+app.patch('/api/owner/carousel/:id', (req, res) => {
+  const existing = db.prepare('SELECT * FROM carousel_slides WHERE id=?').get(req.params.id); if (!existing) return res.sendStatus(404); const b = req.body || {};
+  db.prepare('UPDATE carousel_slides SET title=?,subtitle=?,image_path=?,link_product_id=?,sort_order=?,published=?,updated_at=? WHERE id=?').run(String(b.title ?? existing.title), String(b.subtitle ?? existing.subtitle), String(b.imagePath ?? existing.image_path), b.linkProductId === undefined ? existing.link_product_id : (b.linkProductId || null), Number.isInteger(b.sortOrder) ? b.sortOrder : existing.sort_order, b.published === undefined ? existing.published : (b.published ? 1 : 0), now(), existing.id);
+  audit(req.user, 'carousel.update', 'carousel_slide', existing.id); res.json({ slide: db.prepare('SELECT * FROM carousel_slides WHERE id=?').get(existing.id) });
+});
+app.delete('/api/owner/carousel/:id', (req, res) => { const existing = db.prepare('SELECT id FROM carousel_slides WHERE id=?').get(req.params.id); if (!existing) return res.sendStatus(404); db.prepare('DELETE FROM carousel_slides WHERE id=?').run(existing.id); audit(req.user, 'carousel.delete', 'carousel_slide', existing.id); res.status(204).end(); });
 app.get('/api/owner/orders', (req, res) => res.json({ orders: db.prepare(`SELECT o.*,u.email,u.name FROM orders o JOIN users u ON u.id=o.user_id ORDER BY o.created_at DESC`).all() }));
 app.get('/api/owner/payment-info', (req, res) => res.json({ bank: transferSettings() }));
 app.patch('/api/owner/payment-info', (req, res) => {
@@ -335,6 +405,20 @@ app.post('/api/owner/products/:id/media', mediaUpload.single('media'), (req, res
   audit(req.user, 'product.media.upload', 'product', product.id, { mediaId, type, size: req.file.size });
   res.status(201).json({ media: mediaView(db.prepare('SELECT * FROM product_media WHERE id=?').get(mediaId)) });
 });
+app.post('/api/owner/media/:id/thumbnail', upload.single('thumbnail'), (req, res) => {
+  const media = db.prepare('SELECT * FROM product_media WHERE id=?').get(req.params.id);
+  if (!media || media.media_type !== 'video' || !req.file || !req.file.mimetype.startsWith('image/')) return res.status(400).json({ error: 'video_media_and_image_thumbnail_required' });
+  const thumbnailId = id('thumb'); const target = path.join(MEDIA_DIR, `${thumbnailId}${path.extname(req.file.originalname).toLowerCase() || '.jpg'}`);
+  fs.writeFileSync(target, req.file.buffer);
+  db.prepare('INSERT OR REPLACE INTO media_thumbnails (id,media_id,storage_path,mime_type,size_bytes,created_at) VALUES (?,?,?,?,?,?)').run(thumbnailId, media.id, target, req.file.mimetype, req.file.size, now());
+  audit(req.user, 'product.media.thumbnail.upload', 'product_media', media.id);
+  res.status(201).json({ thumbnail: { id: thumbnailId, media_id: media.id, mime_type: req.file.mimetype, size_bytes: req.file.size } });
+});
+app.get('/api/products/:id/media/:mediaId/thumbnail', (req, res) => {
+  const thumbnail = db.prepare('SELECT t.* FROM media_thumbnails t JOIN product_media m ON m.id=t.media_id JOIN products p ON p.id=m.product_id WHERE t.media_id=? AND m.product_id=? AND p.published=1').get(req.params.mediaId, req.params.id);
+  if (!thumbnail || !fs.existsSync(thumbnail.storage_path)) return res.sendStatus(404);
+  return sendRangedFile(req, res, thumbnail.storage_path, thumbnail.mime_type);
+});
 app.delete('/api/owner/media/:id', (req, res) => {
   const media = db.prepare('SELECT * FROM product_media WHERE id=?').get(req.params.id);
   if (!media) return res.sendStatus(404);
@@ -370,7 +454,12 @@ app.patch('/api/owner/ipa/:id/status', (req, res) => {
   audit(req.user, 'product.ipa.status', 'product_artifact', artifact.id, { status });
   res.json({ artifact: artifactView(db.prepare('SELECT * FROM product_artifacts WHERE id=?').get(artifact.id)) });
 });
-app.get('/api/owner/users', (req,res)=>res.json({users:db.prepare('SELECT id,email,name,role,created_at FROM users ORDER BY created_at DESC').all()}));
+app.get('/api/owner/reviews', (req,res)=>res.json({reviews:db.prepare(`SELECT r.*,u.email,u.name,p.name product_name FROM product_reviews r JOIN users u ON u.id=r.user_id JOIN products p ON p.id=r.product_id ORDER BY r.created_at DESC`).all()}));
+app.patch('/api/owner/reviews/:id', (req,res)=>{const status=String(req.body?.status||'');if(!['published','hidden'].includes(status))return res.status(400).json({error:'invalid_review_status'});const result=db.prepare('UPDATE product_reviews SET status=?,updated_at=? WHERE id=?').run(status,now(),req.params.id);if(!result.changes)return res.sendStatus(404);audit(req.user,'review.status.update','product_review',req.params.id,{status});res.json({ok:true});});
+app.get('/api/owner/users', (req,res)=>res.json({users:db.prepare(`SELECT u.id,u.email,u.name,u.role,u.created_at,COALESCE(a.blocked,0) blocked,COALESCE(a.blocked_reason,'') blocked_reason FROM users u LEFT JOIN user_access a ON a.user_id=u.id ORDER BY u.created_at DESC`).all()}));
+app.patch('/api/owner/users/:id/access',(req,res)=>{const user=db.prepare('SELECT id FROM users WHERE id=?').get(req.params.id);if(!user)return res.sendStatus(404);const blocked=Boolean(req.body?.blocked);const reason=String(req.body?.reason||'').slice(0,500);db.prepare(`INSERT INTO user_access (user_id,blocked,blocked_reason,updated_at) VALUES (?,?,?,?) ON CONFLICT(user_id) DO UPDATE SET blocked=excluded.blocked,blocked_reason=excluded.blocked_reason,updated_at=excluded.updated_at`).run(user.id,blocked?1:0,reason,now());audit(req.user,blocked?'user.block':'user.unblock','user',user.id,{reason});res.json({ok:true,blocked,reason});});
+app.patch('/api/owner/users/:id/permissions',(req,res)=>{const user=db.prepare('SELECT id FROM users WHERE id=?').get(req.params.id);const permissions=Array.isArray(req.body?.permissions)?[...new Set(req.body.permissions.map(String).filter(Boolean))].slice(0,50):null;if(!user||!permissions)return res.status(400).json({error:'user_and_permissions_required'});db.transaction(()=>{db.prepare('DELETE FROM user_permissions WHERE user_id=?').run(user.id);const add=db.prepare('INSERT INTO user_permissions (user_id,permission,created_at) VALUES (?,?,?)');for(const permission of permissions)add.run(user.id,permission.slice(0,100),now());})();audit(req.user,'user.permissions.update','user',user.id,{permissions});res.json({userId:user.id,permissions});});
+app.get('/api/owner/users/:id/permissions',(req,res)=>res.json({userId:req.params.id,permissions:db.prepare('SELECT permission FROM user_permissions WHERE user_id=? ORDER BY permission').all(req.params.id).map((row)=>row.permission)}));
 app.get('/api/owner/devices', (req,res)=>res.json({devices:db.prepare('SELECT d.id,d.display_name,d.platform,d.profile_identifier,d.status,d.consented_at,d.self_reported_at,d.verified_at,d.unlinked_at,d.created_at,d.updated_at,u.email,u.name FROM customer_devices d JOIN users u ON u.id=d.user_id ORDER BY d.created_at DESC').all()}));
 app.get('/api/owner/audit', (req,res)=>res.json({logs:db.prepare('SELECT a.*,u.email actor_email FROM audit_logs a JOIN users u ON u.id=a.actor_user_id ORDER BY a.created_at DESC LIMIT 500').all()}));
 app.get('/api/owner/complaints', (req,res)=>res.json({complaints:db.prepare('SELECT c.id,c.title,c.content,c.image_type,c.status,c.owner_reply,c.created_at,c.updated_at,u.email,u.name FROM complaints c JOIN users u ON u.id=c.user_id ORDER BY c.created_at DESC').all()}));

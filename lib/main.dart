@@ -1,6 +1,7 @@
 import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
+import 'dart:async';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -276,6 +277,7 @@ class LocalStore extends ChangeNotifier {
   final favorites = <String>{};
   final orders = <OrderRecord>[];
   final notifications = <StoreNotification>[];
+  final searchHistory = <String>[];
   final accounts = <LocalAccount>[];
   String? currentAccountId;
   bool notificationPromptAnswered = false;
@@ -304,6 +306,7 @@ class LocalStore extends ChangeNotifier {
     favorites.clear();
     orders.clear();
     notifications.clear();
+    searchHistory.clear();
     complaints.clear();
     devices.clear();
     final accountId = currentAccountId;
@@ -325,6 +328,7 @@ class LocalStore extends ChangeNotifier {
         key: _prefs.getInt('${prefix ?? ''}cart_$key') ?? _prefs.getInt('cart_$key') ?? 0
     });
     favorites.addAll(readList('favorites'));
+    searchHistory.addAll(readList('searchHistory').where((value) => value.trim().isNotEmpty).take(20));
     orders.addAll(readList('orders').map((e) => OrderRecord.fromJson(jsonDecode(e) as Map<String, dynamic>)));
     if (accountId != null) {
       for (final order in orders) {
@@ -364,6 +368,7 @@ class LocalStore extends ChangeNotifier {
       await _prefs.setInt(_personalKey('cart_${item.key}'), item.value);
     }
     await _prefs.setStringList(_personalKey('favorites'), favorites.toList());
+    await _prefs.setStringList(_personalKey('searchHistory'), searchHistory.take(20).toList());
     await _prefs.setStringList(
         _personalKey('orders'), orders.map((o) => jsonEncode(o.toJson())).toList());
     await _prefs.setStringList(_personalKey('notifications'), notifications.map((n) => jsonEncode(n.toJson())).toList());
@@ -449,6 +454,7 @@ class LocalStore extends ChangeNotifier {
     favorites.clear();
     orders.clear();
     notifications.clear();
+    searchHistory.clear();
     complaints.clear();
     devices.clear();
     notifyListeners();
@@ -529,6 +535,16 @@ class LocalStore extends ChangeNotifier {
   void toggleFavorite(String id) {
     favorites.contains(id) ? favorites.remove(id) : favorites.add(id);
     persist();
+    notifyListeners();
+  }
+
+  Future<void> addSearchTerm(String value) async {
+    final term = value.trim();
+    if (term.length < 2) return;
+    searchHistory.removeWhere((item) => item.toLowerCase() == term.toLowerCase());
+    searchHistory.insert(0, term);
+    if (searchHistory.length > 20) searchHistory.removeRange(20, searchHistory.length);
+    await persist();
     notifyListeners();
   }
 
@@ -706,7 +722,7 @@ class SplashGate extends StatefulWidget {
 }
 
 class _SplashGateState extends State<SplashGate> with SingleTickerProviderStateMixin {
-  late final AnimationController controller = AnimationController(vsync: this, duration: const Duration(milliseconds: 900))..forward();
+  late final AnimationController controller = AnimationController(vsync: this, duration: const Duration(milliseconds: 1400))..forward();
   bool ready = false;
 
   @override
@@ -716,7 +732,7 @@ class _SplashGateState extends State<SplashGate> with SingleTickerProviderStateM
   }
 
   Future<void> _prepareFirstRun() async {
-    await Future<void>.delayed(const Duration(milliseconds: 800));
+    await Future<void>.delayed(const Duration(seconds: 7));
     if (!mounted) return;
     if (!widget.store.notificationPromptAnswered) {
       final allow = await showDialog<bool>(
@@ -759,7 +775,14 @@ class _SplashGateState extends State<SplashGate> with SingleTickerProviderStateM
           child: const Column(
             mainAxisSize: MainAxisSize.min,
             children: [
-              Text('♛', style: TextStyle(fontSize: 80, color: royalPurple)),
+              Row(mainAxisSize: MainAxisSize.min, children: const [
+                Text('🦅', style: TextStyle(fontSize: 46)),
+                SizedBox(width: 12),
+                Text('♛', style: TextStyle(fontSize: 80, color: Color(0xFFFFC857))),
+                SizedBox(width: 12),
+                Text('ϟ', style: TextStyle(fontSize: 64, color: Color(0xFFE1C7FF))),
+              ]),
+              SizedBox(height: 12),
               Text('MØSTAĦ', style: TextStyle(fontSize: 32, fontWeight: FontWeight.w900, letterSpacing: 4)),
               Text('ROYAL ULTRA', style: TextStyle(color: royalPurple, letterSpacing: 3)),
             ],
@@ -780,6 +803,7 @@ class AuthPortal extends StatefulWidget {
 class _AuthPortalState extends State<AuthPortal> {
   bool registerMode = false;
   bool busy = false;
+  bool termsAccepted = false;
   String avatarPath = '';
   final name = TextEditingController();
   final username = TextEditingController();
@@ -799,6 +823,10 @@ class _AuthPortalState extends State<AuthPortal> {
 
   Future<void> _submit() async {
     if (busy) return;
+    if (!termsAccepted) {
+      _message('يجب الموافقة على الشروط والأحكام وسياسة الخصوصية أولاً.');
+      return;
+    }
     if (registerMode && password.text != confirmation.text) {
       _message('كلمتا المرور غير متطابقتين.');
       return;
@@ -872,9 +900,17 @@ class _AuthPortalState extends State<AuthPortal> {
                               label: Text(avatarPath.isEmpty ? 'اختيار صورة الحساب (اختياري)' : 'تم اختيار صورة الحساب'),
                             ),
                           ],
+                          CheckboxListTile(
+                            contentPadding: EdgeInsets.zero,
+                            value: termsAccepted,
+                            onChanged: (value) => setState(() => termsAccepted = value ?? false),
+                            title: const Text('أوافق على الشروط والأحكام وسياسة الخصوصية الخاصة بمتجر MOSTASH ROYAL', style: TextStyle(fontSize: 12)),
+                            secondary: termsAccepted ? const Icon(Icons.check_circle, color: Colors.green) : null,
+                            controlAffinity: ListTileControlAffinity.leading,
+                          ),
                           const SizedBox(height: 18),
                           FilledButton(
-                            onPressed: busy ? null : _submit,
+                            onPressed: busy || !termsAccepted ? null : _submit,
                             child: busy ? const SizedBox(height: 20, width: 20, child: CircularProgressIndicator(strokeWidth: 2)) : Text(registerMode ? 'إنشاء الحساب' : 'دخول'),
                           ),
                           TextButton(
@@ -1214,16 +1250,38 @@ class _HeaderGlowPainter extends CustomPainter {
   bool shouldRepaint(covariant _HeaderGlowPainter oldDelegate) => false;
 }
 
-class _PromoBanner extends StatelessWidget {
+class _PromoBanner extends StatefulWidget {
   const _PromoBanner({required this.store, required this.onTap});
   final LocalStore store;
   final VoidCallback onTap;
   @override
+  State<_PromoBanner> createState() => _PromoBannerState();
+}
+
+class _PromoBannerState extends State<_PromoBanner> {
+  Timer? _timer;
+  int _page = 0;
+
+  @override
+  void initState() {
+    super.initState();
+    _timer = Timer.periodic(const Duration(seconds: 5), (_) {
+      if (mounted) setState(() => _page = (_page + 1) % 3);
+    });
+  }
+
+  @override
+  void dispose() {
+    _timer?.cancel();
+    super.dispose();
+  }
+
+  @override
   Widget build(BuildContext context) {
-    final offers = store.publishedProducts.where((p) => p.offer).toList();
-    final offer = offers.isEmpty ? null : offers.first;
+    final offers = widget.store.publishedProducts.where((p) => p.offer).take(3).toList();
+    final offer = offers.isEmpty ? null : offers[_page % offers.length];
     return InkWell(
-      onTap: onTap,
+      onTap: widget.onTap,
       borderRadius: BorderRadius.circular(30),
       child: Container(
         height: 286,
@@ -1248,7 +1306,7 @@ class _PromoBanner extends StatelessWidget {
             const SizedBox(height: 14),
             Align(alignment: Alignment.centerRight, child: Container(padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 10), decoration: BoxDecoration(borderRadius: BorderRadius.circular(24), gradient: const LinearGradient(colors: [Color(0xFFB92EFF), Color(0xFF5E16C6)]), border: Border.all(color: const Color(0xFFE4BDFF)), boxShadow: const [BoxShadow(color: Color(0xFF8B25FF), blurRadius: 14)]), child: const Text('استكشف العرض الآن  ‹', style: TextStyle(fontWeight: FontWeight.bold)))),
             const SizedBox(height: 9),
-            Center(child: Row(mainAxisSize: MainAxisSize.min, children: [for (var i = 0; i < 4; i++) Container(width: i == 0 ? 22 : 8, height: 8, margin: const EdgeInsets.symmetric(horizontal: 4), decoration: BoxDecoration(borderRadius: BorderRadius.circular(8), color: i == 0 ? const Color(0xFFBD42FF) : Colors.white38))])),
+            Center(child: Row(mainAxisSize: MainAxisSize.min, children: [for (var i = 0; i < 3; i++) Container(width: i == (_page % 3) ? 22 : 8, height: 8, margin: const EdgeInsets.symmetric(horizontal: 4), decoration: BoxDecoration(borderRadius: BorderRadius.circular(8), color: i == (_page % 3) ? const Color(0xFFBD42FF) : Colors.white38))])),
           ]))),
         ]),
       ),
@@ -1471,6 +1529,7 @@ class ProductsPage extends StatefulWidget {
 
 class _ProductsPageState extends State<ProductsPage> {
   String query = '';
+  String sortBy = 'newest';
   @override
   Widget build(BuildContext context) {
     final normalizedQuery = query.trim().toLowerCase();
@@ -1480,7 +1539,12 @@ class _ProductsPageState extends State<ProductsPage> {
             p.name.toLowerCase().contains(normalizedQuery) ||
             p.category.toLowerCase().contains(normalizedQuery) ||
             p.description.toLowerCase().contains(normalizedQuery))
-        .toList();
+        .toList()
+      ..sort((a, b) {
+        if (sortBy == 'price_low') return a.price.compareTo(b.price);
+        if (sortBy == 'price_high') return b.price.compareTo(a.price);
+        return a.name.compareTo(b.name);
+      });
     return Column(children: [
       ShellHeader(
           title: widget.category == null ? 'التطبيقات' : widget.category!,
@@ -1489,10 +1553,33 @@ class _ProductsPageState extends State<ProductsPage> {
           padding: const EdgeInsets.symmetric(horizontal: 20),
           child: TextField(
               onChanged: (v) => setState(() => query = v),
+              onSubmitted: (value) { widget.store.addSearchTerm(value); },
               decoration: const InputDecoration(
                   prefixIcon: Icon(Icons.search),
                   hintText: 'ابحث عن منتج أو تصنيف',
                   border: OutlineInputBorder()))),
+      if (query.trim().isEmpty && widget.store.searchHistory.isNotEmpty)
+        SingleChildScrollView(
+          scrollDirection: Axis.horizontal,
+          padding: const EdgeInsets.fromLTRB(20, 10, 20, 0),
+          child: Row(children: [
+            const Text('بحث سابق: ', style: TextStyle(color: Colors.white60, fontSize: 12)),
+            for (final term in widget.store.searchHistory.take(6))
+              Padding(padding: const EdgeInsetsDirectional.only(start: 6), child: ActionChip(label: Text(term), onPressed: () => setState(() => query = term))),
+          ]),
+        ),
+      Padding(
+        padding: const EdgeInsets.fromLTRB(20, 10, 20, 0),
+        child: Row(children: [
+          const Text('الفرز:', style: TextStyle(color: Colors.white70)),
+          const SizedBox(width: 8),
+          DropdownButton<String>(value: sortBy, items: const [
+            DropdownMenuItem(value: 'newest', child: Text('الاسم')),
+            DropdownMenuItem(value: 'price_low', child: Text('السعر الأقل')),
+            DropdownMenuItem(value: 'price_high', child: Text('السعر الأعلى')),
+          ], onChanged: (value) { if (value != null) setState(() => sortBy = value); }),
+        ]),
+      ),
       const SizedBox(height: 14),
       if (products.isEmpty)
         const Expanded(
