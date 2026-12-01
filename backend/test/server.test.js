@@ -158,3 +158,83 @@ test('notification counts and read actions are persistent and user-scoped', asyn
   assert.equal(db.prepare('SELECT read_at FROM notifications WHERE id=?').get('ntf_notification_two').read_at != null, true);
   assert.equal(db.prepare('SELECT read_at FROM notifications WHERE id=?').get('ntf_notification_other').read_at, null);
 });
+
+test('purchase delivery requires an accepted order and IPA access is owner-scoped', async () => {
+  const timestamp = new Date().toISOString();
+  const ownerToken = 'delivery-owner-token';
+  const customerToken = 'delivery-customer-token';
+  const otherToken = 'delivery-other-token';
+  for (const [userId, googleSub, email, role, token] of [
+    ['usr_delivery_owner', 'google-delivery-owner', 'delivery-owner@example.test', 'owner', ownerToken],
+    ['usr_delivery_customer', 'google-delivery-customer', 'delivery-customer@example.test', 'customer', customerToken],
+    ['usr_delivery_other', 'google-delivery-other', 'delivery-other@example.test', 'customer', otherToken],
+  ]) {
+    db.prepare('INSERT INTO users (id,google_sub,email,name,role,created_at,updated_at) VALUES (?,?,?,?,?,?,?)')
+      .run(userId, googleSub, email, email, role, timestamp, timestamp);
+    db.prepare('INSERT INTO sessions (id,user_id,token_hash,expires_at,created_at) VALUES (?,?,?,?,?)')
+      .run(`ses_${userId}`, userId, crypto.createHash('sha256').update(token).digest('hex'), new Date(Date.now() + 3600000).toISOString(), timestamp);
+  }
+  const productId = 'prd_delivery_ipa';
+  db.prepare('INSERT INTO products (id,name,description,price,stock,published,offer,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?)')
+    .run(productId, 'منتج التسليم', 'اختبار دورة الشراء', 25, 2, 1, 0, timestamp, timestamp);
+
+  const uploaded = await request(app)
+    .post(`/api/owner/products/${productId}/ipa`)
+    .set('Authorization', `Bearer ${ownerToken}`)
+    .field('bundleId', 'com.example.delivery')
+    .field('version', '1.0.0')
+    .attach('ipa', Buffer.from('test ipa payload'), 'delivery.ipa');
+  assert.equal(uploaded.status, 201);
+
+  const prePurchaseDownload = await request(app).get(`/api/products/${productId}/ipa`).set('Authorization', `Bearer ${customerToken}`);
+  assert.equal(prePurchaseDownload.status, 404);
+
+  const created = await request(app)
+    .post('/api/orders')
+    .set('Authorization', `Bearer ${customerToken}`)
+    .send({ paymentMethod: 'bank_transfer', items: [{ productId, quantity: 1 }] });
+  assert.equal(created.status, 201);
+  const orderId = created.body.order.id;
+  const pendingDelivery = await request(app).get(`/api/orders/${orderId}/delivery`).set('Authorization', `Bearer ${customerToken}`);
+  assert.equal(pendingDelivery.status, 409);
+
+  const receipt = await request(app)
+    .post(`/api/orders/${orderId}/receipt`)
+    .set('Authorization', `Bearer ${customerToken}`)
+    .attach('receipt', Buffer.from('fake transfer receipt'), 'receipt.png');
+  assert.equal(receipt.status, 201);
+  const codes = await request(app)
+    .post(`/api/owner/products/${productId}/codes`)
+    .set('Authorization', `Bearer ${ownerToken}`)
+    .send({ codes: 'ROYAL-DELIVERY-01' });
+  assert.equal(codes.status, 201);
+
+  const accepted = await request(app)
+    .patch(`/api/owner/orders/${orderId}/status`)
+    .set('Authorization', `Bearer ${ownerToken}`)
+    .send({ status: 'accepted' });
+  assert.equal(accepted.status, 200);
+  const repeatedAcceptance = await request(app)
+    .patch(`/api/owner/orders/${orderId}/status`)
+    .set('Authorization', `Bearer ${ownerToken}`)
+    .send({ status: 'accepted' });
+  assert.equal(repeatedAcceptance.body.unchanged, true);
+
+  const redeemed = await request(app).post(`/api/orders/${orderId}/codes/redeem`).set('Authorization', `Bearer ${customerToken}`);
+  assert.equal(redeemed.status, 200);
+  assert.deepEqual(redeemed.body.codes, ['ROYAL-DELIVERY-01']);
+  const delivery = await request(app).get(`/api/orders/${orderId}/delivery`).set('Authorization', `Bearer ${customerToken}`);
+  assert.equal(delivery.status, 200);
+  assert.equal(delivery.body.codes[0].code, 'ROYAL-DELIVERY-01');
+
+  const authorizedDownload = await request(app).get(`/api/products/${productId}/ipa`).set('Authorization', `Bearer ${customerToken}`);
+  assert.equal(authorizedDownload.status, 200);
+  assert.equal(authorizedDownload.body.toString(), 'test ipa payload');
+  const otherCustomerDownload = await request(app).get(`/api/products/${productId}/ipa`).set('Authorization', `Bearer ${otherToken}`);
+  assert.equal(otherCustomerDownload.status, 404);
+  const otherCustomerOrder = await request(app).get(`/api/orders/${orderId}`).set('Authorization', `Bearer ${otherToken}`);
+  assert.equal(otherCustomerOrder.status, 404);
+  const acceptanceNotifications = db.prepare('SELECT COUNT(*) AS count FROM notifications WHERE user_id=? AND message LIKE ?')
+    .get('usr_delivery_customer', `%${orderId}: accepted%`);
+  assert.equal(acceptanceNotifications.count, 1);
+});

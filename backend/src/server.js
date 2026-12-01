@@ -136,14 +136,20 @@ app.get('/api/products/:id/media/:mediaId', (req, res) => {
   if (!media || !media.published || !fs.existsSync(media.storage_path)) return res.sendStatus(404);
   res.type(media.mime_type).download(media.storage_path, media.original_name);
 });
+function canReceiveProduct(user, productId) {
+  return user.role === 'owner' || Boolean(db.prepare(`SELECT 1 FROM orders o
+    JOIN order_items oi ON oi.order_id=o.id
+    WHERE o.user_id=? AND oi.product_id=? AND o.status IN ('accepted','completed')
+    LIMIT 1`).get(user.id, productId));
+}
 app.get('/api/products/:id/ipa', auth, (req, res) => {
   const artifact = db.prepare('SELECT a.*,p.published FROM product_artifacts a JOIN products p ON p.id=a.product_id WHERE a.product_id=?').get(req.params.id);
-  if (!artifact || (!artifact.published && req.user.role !== 'owner') || !fs.existsSync(artifact.storage_path)) return res.sendStatus(404);
+  if (!artifact || (!artifact.published && req.user.role !== 'owner') || !canReceiveProduct(req.user, req.params.id) || !fs.existsSync(artifact.storage_path)) return res.sendStatus(404);
   res.type('application/octet-stream').download(artifact.storage_path, artifact.original_name);
 });
 app.get('/api/products/:id/ipa/meta', auth, (req, res) => {
   const artifact = db.prepare('SELECT a.*,p.published FROM product_artifacts a JOIN products p ON p.id=a.product_id WHERE a.product_id=?').get(req.params.id);
-  if (!artifact || (!artifact.published && req.user.role !== 'owner')) return res.sendStatus(404);
+  if (!artifact || (!artifact.published && req.user.role !== 'owner') || !canReceiveProduct(req.user, req.params.id)) return res.sendStatus(404);
   res.json({ artifact: artifactView(artifact) });
 });
 app.get('/api/devices', auth, (req, res) => {
@@ -195,7 +201,8 @@ app.post('/api/orders', auth, (req, res) => {
       audit(req.user, 'order.create', 'order', orderId, { total });
       return orderId;
     });
-    res.status(201).json({ order: getOrder(create, req.user.id) });
+    const orderId = create();
+    res.status(201).json({ order: getOrder(orderId, req.user.id) });
   } catch (e) { res.status(409).json({ error: e.message === 'product_unavailable' ? e.message : 'order_creation_failed' }); }
 });
 function getOrder(orderId, userId) {
@@ -204,6 +211,16 @@ function getOrder(orderId, userId) {
 }
 app.get('/api/orders', auth, (req, res) => res.json({ orders: db.prepare('SELECT * FROM orders WHERE user_id=? ORDER BY created_at DESC').all(req.user.id).map(o => ({ ...o, items: db.prepare('SELECT * FROM order_items WHERE order_id=?').all(o.id) })) }));
 app.get('/api/orders/:id', auth, (req, res) => { const order = req.user.role === 'owner' ? db.prepare('SELECT * FROM orders WHERE id=?').get(req.params.id) : db.prepare('SELECT * FROM orders WHERE id=? AND user_id=?').get(req.params.id, req.user.id); if (!order) return res.sendStatus(404); order.items = db.prepare('SELECT * FROM order_items WHERE order_id=?').all(order.id); res.json({ order }); });
+app.get('/api/orders/:id/delivery', auth, (req, res) => {
+  const order = req.user.role === 'owner'
+    ? db.prepare('SELECT * FROM orders WHERE id=?').get(req.params.id)
+    : db.prepare('SELECT * FROM orders WHERE id=? AND user_id=?').get(req.params.id, req.user.id);
+  if (!order) return res.sendStatus(404);
+  if (!['accepted', 'completed'].includes(order.status)) return res.status(409).json({ error: 'order_not_accepted_for_delivery' });
+  const codes = db.prepare(`SELECT id,product_id,code,redeemed_at FROM product_codes
+    WHERE order_id=? AND redeemed_by=? ORDER BY redeemed_at`).all(order.id, order.user_id);
+  res.json({ orderId: order.id, status: order.status, codes });
+});
 app.post('/api/orders/:id/receipt', auth, upload.single('receipt'), (req, res) => {
   const order = db.prepare('SELECT * FROM orders WHERE id=? AND user_id=?').get(req.params.id, req.user.id);
   if (!order || !req.file) return res.status(400).json({ error: 'order_and_receipt_required' });
@@ -246,7 +263,8 @@ app.get('/api/owner/orders', (req, res) => res.json({ orders: db.prepare(`SELECT
 app.patch('/api/owner/orders/:id/status', (req, res) => {
   const allowed = ['under_review','accepted','rejected','completed']; const { status, reason = '' } = req.body || {}; if (!allowed.includes(status)) return res.status(400).json({ error: 'invalid_status' });
   const order = db.prepare('SELECT * FROM orders WHERE id=?').get(req.params.id); if (!order) return res.sendStatus(404);
-  db.prepare('UPDATE orders SET status=?,rejection_reason=?,updated_at=? WHERE id=?').run(status, reason, now(), order.id); notify(order.user_id, `تحديث الطلب ${order.id}: ${status}${reason ? ` — ${reason}` : ''}`); audit(req.user, 'order.status.update', 'order', order.id, { status, reason }); res.json({ ok: true });
+  if (order.status === status && order.rejection_reason === reason) return res.json({ ok: true, unchanged: true });
+  db.prepare('UPDATE orders SET status=?,rejection_reason=?,updated_at=? WHERE id=?').run(status, reason, now(), order.id); notify(order.user_id, `تحديث الطلب ${order.id}: ${status}${reason ? ` — ${reason}` : ''}`); audit(req.user, 'order.status.update', 'order', order.id, { status, reason }); res.json({ ok: true, unchanged: false });
 });
 app.get('/api/owner/receipts/:orderId', (req, res) => { const receipt = db.prepare('SELECT * FROM payment_receipts WHERE order_id=?').get(req.params.orderId); if (!receipt || !fs.existsSync(receipt.storage_path)) return res.sendStatus(404); audit(req.user, 'receipt.view', 'order', req.params.orderId); res.type(receipt.media_type).sendFile(path.resolve(receipt.storage_path)); });
 app.post('/api/owner/products', (req, res) => { const b=req.body||{}; if (!b.name || !Number.isFinite(Number(b.price))) return res.status(400).json({error:'name_and_price_required'}); const productId=id('prd'); db.prepare('INSERT INTO products (id,name,description,price,category_id,stock,published,offer,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?)').run(productId,b.name,b.description||'',Number(b.price),b.categoryId||null,Number(b.stock||0),b.published?1:0,b.offer?1:0,now(),now()); audit(req.user,'product.create','product',productId); res.status(201).json({ product: db.prepare('SELECT * FROM products WHERE id=?').get(productId) }); });

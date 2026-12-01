@@ -9,7 +9,9 @@ import UserNotifications
     didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]?
   ) -> Bool {
     GeneratedPluginRegistrant.register(with: self)
-    let registrar = self.registrar(forPlugin: "MostashNotificationPermission")
+    guard let registrar = self.registrar(forPlugin: "MostashNotificationPermission") else {
+      return super.application(application, didFinishLaunchingWithOptions: launchOptions)
+    }
     let channel = FlutterMethodChannel(
       name: "mostash_royal/notifications",
       binaryMessenger: registrar.messenger()

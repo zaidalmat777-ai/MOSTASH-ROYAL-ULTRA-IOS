@@ -13,6 +13,7 @@ import 'package:url_launcher/url_launcher.dart';
 const royalPurple = Color(0xFF9B5CFF);
 const royalBlack = Color(0xFF17171D);
 const royalCard = Color(0xFF15121F);
+const ownerPin = String.fromEnvironment('MOSTASH_OWNER_PIN');
 const deviceProfileUrl = String.fromEnvironment('MOSTASH_DEVICE_PROFILE_URL');
 const signerGuideUrl = String.fromEnvironment('MOSTASH_SIGNER_GUIDE_URL');
 
@@ -107,7 +108,7 @@ class OrderRecord {
   final DateTime createdAt;
   String status;
   final String paymentMethod;
-  final String customerId;
+  String customerId;
   String rejectionReason;
   final String receiptPath;
 
@@ -284,15 +285,43 @@ class LocalStore extends ChangeNotifier {
       ..clear()
       ..addAll((_prefs.getStringList('products') ?? [])
           .map((e) => Product.fromJson(jsonDecode(e) as Map<String, dynamic>)));
+    await _loadPersonalData();
+  }
+
+  Future<void> _loadPersonalData() async {
+    cart.clear();
+    favorites.clear();
+    orders.clear();
+    notifications.clear();
+    complaints.clear();
+    devices.clear();
+    final accountId = currentAccountId;
+    final prefix = accountId == null ? null : 'account_${accountId}_';
+    final initialized = accountId == null || (_prefs.getBool('accountDataInitialized_$accountId') ?? false);
+    final legacyOwner = accountId == null ? null : _prefs.getString('legacyAccountDataOwner');
+    final canReadLegacy = accountId == null || legacyOwner == null || legacyOwner == accountId;
+    List<String> readList(String key) {
+      if (prefix != null && initialized) return _prefs.getStringList('$prefix$key') ?? <String>[];
+      if (prefix != null) {
+        final scoped = _prefs.getStringList('$prefix$key');
+        if (scoped != null) return scoped;
+      }
+      return canReadLegacy ? (_prefs.getStringList(key) ?? <String>[]) : <String>[];
+    }
+    final cartKeys = readList('cartKeys');
     cart.addAll({
-      for (final key in _prefs.getStringList('cartKeys') ?? [])
-        key: _prefs.getInt('cart_$key') ?? 0
+      for (final key in cartKeys)
+        key: _prefs.getInt('${prefix ?? ''}cart_$key') ?? _prefs.getInt('cart_$key') ?? 0
     });
-    favorites.addAll(_prefs.getStringList('favorites') ?? []);
-    orders.addAll((_prefs.getStringList('orders') ?? []).map(
-        (e) => OrderRecord.fromJson(jsonDecode(e) as Map<String, dynamic>)));
+    favorites.addAll(readList('favorites'));
+    orders.addAll(readList('orders').map((e) => OrderRecord.fromJson(jsonDecode(e) as Map<String, dynamic>)));
+    if (accountId != null) {
+      for (final order in orders) {
+        if (order.customerId == 'local-customer') order.customerId = accountId;
+      }
+    }
     // Migrate legacy string notifications in-place; old entries are retained and start unread.
-    for (final raw in _prefs.getStringList('notifications') ?? <String>[]) {
+    for (final raw in readList('notifications')) {
       dynamic decoded;
       try { decoded = jsonDecode(raw); } catch (_) { decoded = raw; }
       if (decoded is Map<String, dynamic> && decoded['id'] is String) {
@@ -306,26 +335,33 @@ class LocalStore extends ChangeNotifier {
         ));
       }
     }
-    complaints.addAll((_prefs.getStringList('complaints') ?? []).map((e) => Map<String, dynamic>.from(jsonDecode(e) as Map)));
-    devices.addAll((_prefs.getStringList('devices') ?? []).map(
-        (e) => DeviceRegistration.fromJson(jsonDecode(e) as Map<String, dynamic>)));
+    complaints.addAll(readList('complaints').map((e) => Map<String, dynamic>.from(jsonDecode(e) as Map)));
+    devices.addAll(readList('devices').map((e) => DeviceRegistration.fromJson(jsonDecode(e) as Map<String, dynamic>)));
+    if (accountId != null && !initialized) {
+      if (legacyOwner == null) await _prefs.setString('legacyAccountDataOwner', accountId);
+      await persist();
+    }
   }
+
+  String _personalKey(String key) => currentAccountId == null ? key : 'account_${currentAccountId}_$key';
 
   Future<void> persist() async {
     await _prefs.setStringList(
         'products', products.map((p) => jsonEncode(p.toJson())).toList());
-    await _prefs.setStringList('cartKeys', cart.keys.toList());
+    await _prefs.setStringList(_personalKey('cartKeys'), cart.keys.toList());
     for (final item in cart.entries) {
-      await _prefs.setInt('cart_${item.key}', item.value);
+      await _prefs.setInt(_personalKey('cart_${item.key}'), item.value);
     }
-    await _prefs.setStringList('favorites', favorites.toList());
+    await _prefs.setStringList(_personalKey('favorites'), favorites.toList());
     await _prefs.setStringList(
-        'orders', orders.map((o) => jsonEncode(o.toJson())).toList());
-    await _prefs.setStringList('notifications', notifications.map((n) => jsonEncode(n.toJson())).toList());
-    await _prefs.setStringList('localAccounts', accounts.map((a) => jsonEncode(a.toJson())).toList());
-    await _prefs.setStringList('complaints', complaints.map(jsonEncode).toList());
+        _personalKey('orders'), orders.map((o) => jsonEncode(o.toJson())).toList());
+    await _prefs.setStringList(_personalKey('notifications'), notifications.map((n) => jsonEncode(n.toJson())).toList());
     await _prefs.setStringList(
-        'devices', devices.map((d) => jsonEncode(d.toJson())).toList());
+        'localAccounts', accounts.map((a) => jsonEncode(a.toJson())).toList());
+    await _prefs.setStringList(_personalKey('complaints'), complaints.map(jsonEncode).toList());
+    await _prefs.setStringList(
+        _personalKey('devices'), devices.map((d) => jsonEncode(d.toJson())).toList());
+    if (currentAccountId != null) await _prefs.setBool('accountDataInitialized_$currentAccountId', true);
   }
 
   LocalAccount? get currentAccount {
@@ -388,14 +424,54 @@ class LocalStore extends ChangeNotifier {
     }
     currentAccountId = match.id;
     await _prefs.setString('currentAccountId', match.id);
+    await _loadPersonalData();
     notifyListeners();
     return null;
   }
 
   Future<void> logoutLocal() async {
+    await persist();
     currentAccountId = null;
+    ownerUnlocked = false;
     await _prefs.remove('currentAccountId');
+    cart.clear();
+    favorites.clear();
+    orders.clear();
+    notifications.clear();
+    complaints.clear();
+    devices.clear();
     notifyListeners();
+  }
+
+  Future<String?> updateCurrentProfile({
+    required String name,
+    required String username,
+    String? avatarPath,
+  }) async {
+    final current = currentAccount;
+    if (current == null) return 'لا توجد جلسة حساب محلية.';
+    final cleanName = name.trim();
+    final cleanUsername = username.trim();
+    if (cleanName.isEmpty || cleanUsername.isEmpty) return 'الاسم واسم المستخدم مطلوبان.';
+    if (accounts.any((a) => a.id != current.id && a.username.toLowerCase() == cleanUsername.toLowerCase())) {
+      return 'اسم المستخدم مستخدم بالفعل.';
+    }
+    final updated = LocalAccount(
+      id: current.id,
+      name: cleanName,
+      username: cleanUsername,
+      email: current.email,
+      passwordSalt: current.passwordSalt,
+      passwordDigest: current.passwordDigest,
+      createdAt: current.createdAt,
+      avatarPath: avatarPath ?? current.avatarPath,
+    );
+    final index = accounts.indexWhere((a) => a.id == current.id);
+    if (index < 0) return 'تعذر العثور على الحساب المحلي.';
+    accounts[index] = updated;
+    await persist();
+    notifyListeners();
+    return null;
   }
 
   Future<void> saveNotificationPromptChoice() async {
@@ -445,6 +521,18 @@ class LocalStore extends ChangeNotifier {
     notifyListeners();
   }
 
+  Future<void> clearFavorites() async {
+    favorites.clear();
+    await persist();
+    notifyListeners();
+  }
+
+  Future<void> clearCart() async {
+    cart.clear();
+    await persist();
+    notifyListeners();
+  }
+
   bool addToCart(Product product) {
     if (!product.published || product.stock <= 0) return false;
     final current = cart[product.id] ?? 0;
@@ -474,6 +562,10 @@ class LocalStore extends ChangeNotifier {
         final product = products.where((p) => p.id == e.key).firstOrNull;
         return sum + (product?.price ?? 0) * e.value;
       });
+
+  bool canReceiveProduct(String productId) => orders.any((order) =>
+      const ['مقبول', 'جاهز للتسليم', 'مكتمل'].contains(order.status) &&
+      order.items.any((item) => item['productId'] == productId));
 
   List<Product> get publishedProducts =>
       products.where((product) => product.published).toList();
@@ -540,6 +632,7 @@ class LocalStore extends ChangeNotifier {
             createdAt: DateTime.now(),
             status: 'بانتظار الدفع',
             paymentMethod: 'تحويل بنكي',
+            customerId: currentAccountId ?? 'legacy-customer',
             receiptPath: receiptPath);
     orders.insert(0, order);
     for (final entry in entries) {
@@ -805,7 +898,7 @@ class _HomeShellState extends State<HomeShell> {
       ProductsPage(store: widget.store),
       FavoritesPage(store: widget.store),
       CartPage(store: widget.store),
-      ProfilePage(store: widget.store)
+      ProfilePage(store: widget.store, onNavigate: (value) => setState(() => tab = value))
     ];
     return Directionality(
       textDirection:
@@ -957,12 +1050,14 @@ class HomePage extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final categories = [
-      (Icons.apps_rounded, 'الكل'),
-      (Icons.star_rounded, 'تطبيقات بلس'),
-      (Icons.sports_esports_rounded, 'الألعاب'),
-      (Icons.emoji_events_rounded, 'Yalla Ludo'),
-    ];
+    final categories = ['الكل', ...store.categories].toSet().map((label) => (
+          label.contains('لعبة') || label.contains('ألعاب')
+              ? Icons.sports_esports_rounded
+              : label.toLowerCase().contains('yalla')
+                  ? Icons.emoji_events_rounded
+                  : Icons.apps_rounded,
+          label,
+        )).toList();
     final products = store.publishedProducts;
     return ListView(
       padding: const EdgeInsets.only(bottom: 30),
@@ -1004,7 +1099,42 @@ class HomePage extends StatelessWidget {
 
   Future<void> _openOwnerGate(BuildContext context) async {
     if (!context.mounted) return;
-    await Navigator.push(context, MaterialPageRoute(builder: (_) => AdminPage(store: store)));
+    if (ownerPin.isEmpty) {
+      await showDialog<void>(
+        context: context,
+        builder: (_) => const AlertDialog(
+          title: Text('لوحة المالك غير مهيأة'),
+          content: Text('لم يُضبط MOSTASH_OWNER_PIN في إعدادات البناء. لن نفتح لوحة الإدارة دون رمز سري مضبوط.'),
+        ),
+      );
+      return;
+    }
+    final controller = TextEditingController();
+    final accepted = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: const Text('دخول المالك'),
+        content: TextField(
+          controller: controller,
+          autofocus: true,
+          obscureText: true,
+          onSubmitted: (_) => Navigator.pop(dialogContext, controller.text == ownerPin),
+          decoration: const InputDecoration(labelText: 'رمز المالك'),
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(dialogContext, false), child: const Text('إلغاء')),
+          FilledButton(onPressed: () => Navigator.pop(dialogContext, controller.text == ownerPin), child: const Text('تحقق')),
+        ],
+      ),
+    );
+    controller.dispose();
+    if (accepted == true && context.mounted) {
+      store.ownerUnlocked = true;
+      await Navigator.push(context, MaterialPageRoute(builder: (_) => AdminPage(store: store)));
+      store.ownerUnlocked = false;
+    } else if (context.mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('رمز المالك غير صحيح.')));
+    }
   }
 }
 
@@ -1159,7 +1289,8 @@ class _HomeAppCard extends StatelessWidget {
   final LocalStore store;
   @override
   Widget build(BuildContext context) {
-    final hasInstallLink = product.ipaDownloadUrl.trim().isNotEmpty;
+    final hasInstallLink = product.ipaDownloadUrl.trim().isNotEmpty &&
+        store.canReceiveProduct(product.id);
     return Padding(
     padding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
     child: InkWell(
@@ -1189,9 +1320,11 @@ class _HomeAppCard extends StatelessWidget {
             ]),
           ])),
           const SizedBox(width: 8),
-          SizedBox(width: 82, child: FilledButton(onPressed: product.stock > 0 ? () async {
+          SizedBox(width: 82, child: FilledButton(onPressed: product.stock > 0 || hasInstallLink ? () async {
             if (hasInstallLink) {
-              await launchUrl(Uri.parse(product.ipaDownloadUrl), mode: LaunchMode.externalApplication);
+              final uri = Uri.tryParse(product.ipaDownloadUrl);
+              final opened = uri != null && await launchUrl(uri, mode: LaunchMode.externalApplication);
+              if (!opened && context.mounted) ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('تعذر فتح رابط التثبيت. تحقق من الرابط أو طريقة التوزيع.')));
             } else {
               await Navigator.push(context, MaterialPageRoute(builder: (_) => ProductDetailPage(product: product, store: store)));
             }
@@ -1204,13 +1337,14 @@ class _HomeAppCard extends StatelessWidget {
 }
 
 class _ProductVisual extends StatelessWidget {
-  const _ProductVisual({required this.product});
+  const _ProductVisual({required this.product, this.size = 76});
   final Product product;
+  final double size;
   @override
   Widget build(BuildContext context) {
     final path = product.imagePath;
     final image = path.isNotEmpty && File(path).existsSync() ? Image.file(File(path), fit: BoxFit.cover) : const Icon(Icons.apps_rounded, size: 42, color: Colors.white);
-    return Container(width: 76, height: 76, clipBehavior: Clip.antiAlias, decoration: BoxDecoration(borderRadius: BorderRadius.circular(18), gradient: const LinearGradient(colors: [Color(0xFFB12EFF), Color(0xFF00A88A)])), child: image);
+    return Container(width: size, height: size, clipBehavior: Clip.antiAlias, decoration: BoxDecoration(borderRadius: BorderRadius.circular(18), gradient: const LinearGradient(colors: [Color(0xFF361B58), Color(0xFF17131F)])), child: image);
   }
 }
 
@@ -1326,9 +1460,13 @@ class _ProductsPageState extends State<ProductsPage> {
   String query = '';
   @override
   Widget build(BuildContext context) {
+    final normalizedQuery = query.trim().toLowerCase();
     final products = widget.store.publishedProducts
         .where(_matchesCategory)
-        .where((p) => p.name.contains(query) || p.category.contains(query))
+        .where((p) => normalizedQuery.isEmpty ||
+            p.name.toLowerCase().contains(normalizedQuery) ||
+            p.category.toLowerCase().contains(normalizedQuery) ||
+            p.description.toLowerCase().contains(normalizedQuery))
         .toList();
     return Column(children: [
       ShellHeader(
@@ -1343,7 +1481,25 @@ class _ProductsPageState extends State<ProductsPage> {
                   hintText: 'ابحث عن منتج أو تصنيف',
                   border: OutlineInputBorder()))),
       const SizedBox(height: 14),
-      Expanded(
+      if (products.isEmpty)
+        const Expanded(
+          child: Center(
+            child: Padding(
+              padding: EdgeInsets.all(24),
+              child: GlassCard(
+                child: Column(mainAxisSize: MainAxisSize.min, children: [
+                  Icon(Icons.search_off_rounded, size: 42, color: royalPurple),
+                  SizedBox(height: 12),
+                  Text('لا توجد منتجات مطابقة', style: TextStyle(fontWeight: FontWeight.w800)),
+                  SizedBox(height: 5),
+                  Text('جرّب كلمة بحث أو تصنيفًا مختلفًا.', textAlign: TextAlign.center, style: TextStyle(color: Colors.white60)),
+                ]),
+              ),
+            ),
+          ),
+        )
+      else
+        Expanded(
           child: GridView.builder(
               padding: const EdgeInsets.all(20),
               gridDelegate: const SliverGridDelegateWithMaxCrossAxisExtent(
@@ -1383,13 +1539,33 @@ class ProductCard extends StatelessWidget {
           child:
               Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
             Expanded(
-                child: Container(
-                    decoration: BoxDecoration(
-                        color: royalPurple.withOpacity(.14),
-                        borderRadius: BorderRadius.circular(16)),
-                    child: const Center(
-                        child: Icon(Icons.inventory_2_outlined,
-                            size: 46, color: royalPurple)))),
+                child: Center(
+                    child: AspectRatio(
+                        aspectRatio: 1,
+                        child: ClipRRect(
+                            borderRadius: BorderRadius.circular(16),
+                            child: Stack(fit: StackFit.expand, children: [
+                              if (product.imagePath.isNotEmpty && File(product.imagePath).existsSync())
+                                Image.file(File(product.imagePath), fit: BoxFit.cover)
+                              else
+                                Container(
+                                  decoration: BoxDecoration(
+                                    gradient: LinearGradient(
+                                      begin: Alignment.topRight,
+                                      end: Alignment.bottomLeft,
+                                      colors: [royalPurple.withOpacity(.36), const Color(0xFF14101C)],
+                                    ),
+                                  ),
+                                  child: const Icon(Icons.apps_rounded, size: 46, color: royalPurple),
+                                ),
+                              if (product.offer)
+                                Positioned(top: 8, right: 8, child: Container(
+                                  padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                                  decoration: BoxDecoration(color: const Color(0xFF8C45D9), borderRadius: BorderRadius.circular(12)),
+                                  child: const Text('عرض', style: TextStyle(fontSize: 10, fontWeight: FontWeight.bold)),
+                                )),
+                            ])),
+                    ))),
             const SizedBox(height: 10),
             Text(product.name,
                 maxLines: 2,
@@ -1442,13 +1618,21 @@ class ProductDetailPage extends StatelessWidget {
   Widget build(BuildContext context) => Scaffold(
       appBar: AppBar(title: const Text('تفاصيل المنتج')),
       body: ListView(padding: const EdgeInsets.all(20), children: [
-        Container(
+        ClipRRect(
+          borderRadius: BorderRadius.circular(28),
+          child: SizedBox(
             height: 260,
-            decoration: BoxDecoration(
-                color: royalPurple.withOpacity(.15),
-                borderRadius: BorderRadius.circular(28)),
-            child:
-                const Icon(Icons.auto_awesome, size: 100, color: royalPurple)),
+            width: double.infinity,
+            child: product.imagePath.isNotEmpty && File(product.imagePath).existsSync()
+                ? Image.file(File(product.imagePath), fit: BoxFit.cover)
+                : Container(
+                    decoration: BoxDecoration(
+                      gradient: LinearGradient(colors: [royalPurple.withOpacity(.3), royalCard]),
+                    ),
+                    child: const Icon(Icons.auto_awesome, size: 100, color: royalPurple),
+                  ),
+          ),
+        ),
         const SizedBox(height: 22),
         Text(product.name,
             style: Theme.of(context)
@@ -1462,99 +1646,307 @@ class ProductDetailPage extends StatelessWidget {
             style: const TextStyle(
                 fontSize: 25, color: royalPurple, fontWeight: FontWeight.bold)),
         const SizedBox(height: 24),
-        FilledButton.icon(
-            onPressed: product.stock > 0 && product.published
-                ? () {
-                    store.addToCart(product);
-                    Navigator.pop(context);
-                  }
-                : null,
-            icon: const Icon(Icons.add_shopping_cart),
-            label: const Text('إضافة إلى السلة'))
+        if (product.videoPath.isNotEmpty)
+          OutlinedButton.icon(
+            onPressed: () async {
+              final opened = await launchUrl(Uri.file(product.videoPath), mode: LaunchMode.externalApplication);
+              if (!opened && context.mounted) ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('تعذر فتح الفيديو على هذا الجهاز.')));
+            },
+            icon: const Icon(Icons.play_circle_outline),
+            label: const Text('معاينة الفيديو'),
+          ),
+        if (store.canReceiveProduct(product.id) && product.ipaDownloadUrl.isNotEmpty)
+          FilledButton.icon(
+            onPressed: () async {
+              final uri = Uri.tryParse(product.ipaDownloadUrl);
+              final opened = uri != null && await launchUrl(uri, mode: LaunchMode.externalApplication);
+              if (!opened && context.mounted) ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('تعذر فتح رابط التثبيت؛ تحقق من صلاحية الملف وتوزيعه.')));
+            },
+            icon: const Icon(Icons.download_for_offline_outlined),
+            label: const Text('استلام التطبيق'),
+          )
+        else
+          FilledButton.icon(
+              onPressed: product.stock > 0 && product.published
+                  ? () {
+                      final added = store.addToCart(product);
+                      if (added) Navigator.pop(context);
+                      else ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('المنتج غير متوفر حالياً.')));
+                    }
+                  : null,
+              icon: const Icon(Icons.add_shopping_cart),
+              label: const Text('إضافة إلى السلة'))
       ]));
 }
 
 class FavoritesPage extends StatelessWidget {
   const FavoritesPage({super.key, required this.store});
   final LocalStore store;
+
   @override
-  Widget build(BuildContext context) {
-    final items = store.publishedProducts
-        .where((p) => store.favorites.contains(p.id))
-        .toList();
-    return Column(children: [
-      const ShellHeader(title: 'المفضلة'),
-      Expanded(
-          child: items.isEmpty
-              ? const Center(child: Text('لم تضف منتجات للمفضلة بعد'))
-              : GridView.builder(
-                  padding: const EdgeInsets.all(20),
-                  gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
-                      crossAxisCount: 2,
-                      crossAxisSpacing: 12,
-                      mainAxisSpacing: 12,
-                      childAspectRatio: .64),
-                  itemCount: items.length,
-                  itemBuilder: (_, i) =>
-                      ProductCard(product: items[i], store: store))),
-    ]);
-  }
+  Widget build(BuildContext context) => AnimatedBuilder(
+        animation: store,
+        builder: (context, _) {
+          final items = store.publishedProducts
+              .where((p) => store.favorites.contains(p.id))
+              .toList();
+          return Column(children: [
+            ShellHeader(
+              title: 'المفضلة',
+              action: items.isEmpty
+                  ? null
+                  : IconButton(
+                      tooltip: 'إزالة جميع العناصر',
+                      onPressed: store.clearFavorites,
+                      icon: const Icon(Icons.delete_sweep_outlined, color: Colors.white70),
+                    ),
+            ),
+            Expanded(
+              child: items.isEmpty
+                  ? Center(
+                      child: Padding(
+                        padding: const EdgeInsets.all(28),
+                        child: GlassCard(
+                          child: Column(mainAxisSize: MainAxisSize.min, children: [
+                            Container(
+                              width: 78,
+                              height: 78,
+                              decoration: BoxDecoration(
+                                shape: BoxShape.circle,
+                                color: royalPurple.withOpacity(.15),
+                                boxShadow: [BoxShadow(color: royalPurple.withOpacity(.24), blurRadius: 26)],
+                              ),
+                              child: const Icon(Icons.favorite_border_rounded, size: 38, color: royalPurple),
+                            ),
+                            const SizedBox(height: 16),
+                            const Text('قائمتك الملكية بانتظارك', style: TextStyle(fontSize: 19, fontWeight: FontWeight.w800)),
+                            const SizedBox(height: 8),
+                            const Text('أضف المنتجات التي تهمك إلى المفضلة لتجدها هنا بسرعة.', textAlign: TextAlign.center, style: TextStyle(color: Colors.white60)),
+                            const SizedBox(height: 16),
+                            FilledButton.icon(
+                              onPressed: () => Navigator.of(context).push(MaterialPageRoute(builder: (_) => ProductsPage(store: store))),
+                              icon: const Icon(Icons.explore_outlined),
+                              label: const Text('استكشف المنتجات'),
+                            ),
+                          ]),
+                        ),
+                      ),
+                    )
+                  : ListView.separated(
+                      padding: const EdgeInsets.fromLTRB(16, 6, 16, 24),
+                      itemCount: items.length,
+                      separatorBuilder: (_, __) => const SizedBox(height: 12),
+                      itemBuilder: (_, index) => _FavoriteProductCard(product: items[index], store: store),
+                    ),
+            ),
+          ]);
+        },
+      );
+}
+
+class _FavoriteProductCard extends StatelessWidget {
+  const _FavoriteProductCard({required this.product, required this.store});
+  final Product product;
+  final LocalStore store;
+
+  @override
+  Widget build(BuildContext context) => GlassCard(
+        padding: const EdgeInsets.all(12),
+        child: Column(children: [
+          Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
+            _ProductVisual(product: product, size: 88),
+            const SizedBox(width: 12),
+            Expanded(
+              child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                Text(product.name, maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w800)),
+                const SizedBox(height: 5),
+                Text(product.description.isEmpty ? product.category : product.description,
+                    maxLines: 2, overflow: TextOverflow.ellipsis, style: const TextStyle(color: Colors.white60, fontSize: 12, height: 1.35)),
+                const SizedBox(height: 7),
+                Text('${product.price.toStringAsFixed(2)} ر.س', style: const TextStyle(color: Color(0xFFFFD86B), fontSize: 15, fontWeight: FontWeight.w900)),
+              ]),
+            ),
+            IconButton(
+              tooltip: 'إزالة من المفضلة',
+              onPressed: () => store.toggleFavorite(product.id),
+              icon: const Icon(Icons.favorite, color: Color(0xFFFF5E9C)),
+            ),
+          ]),
+          const SizedBox(height: 10),
+          Row(children: [
+            Expanded(
+              child: OutlinedButton.icon(
+                onPressed: () => Navigator.of(context).push(MaterialPageRoute(builder: (_) => ProductDetailPage(product: product, store: store))),
+                icon: const Icon(Icons.open_in_new, size: 17),
+                label: const Text('عرض المنتج'),
+              ),
+            ),
+            const SizedBox(width: 8),
+            Expanded(
+              child: FilledButton.icon(
+                onPressed: product.stock > 0 && product.published
+                    ? () {
+                        final added = store.addToCart(product);
+                        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(added ? 'أضيف المنتج إلى السلة' : 'لا تتوفر كمية إضافية')));
+                      }
+                    : null,
+                icon: const Icon(Icons.add_shopping_cart, size: 17),
+                label: const Text('أضف للسلة'),
+              ),
+            ),
+          ]),
+        ]),
+      );
 }
 
 class CartPage extends StatelessWidget {
   const CartPage({super.key, required this.store});
   final LocalStore store;
+
   @override
-  Widget build(BuildContext context) {
-    final items = store.cart.entries
-        .map((e) {
-          final product =
-              store.products.where((p) => p.id == e.key).firstOrNull;
-          return product == null ? null : MapEntry(product, e.value);
-        })
-        .whereType<MapEntry<Product, int>>()
-        .toList();
-    return Column(children: [
-      const ShellHeader(title: 'السلة'),
-      if (items.isEmpty)
-        const Expanded(child: Center(child: Text('السلة فارغة')))
-      else
-        Expanded(
-            child: ListView(padding: const EdgeInsets.all(20), children: [
-          ...items.map((item) => Card(
-              child: ListTile(
-                  leading: const CircleAvatar(
-                      backgroundColor: royalPurple,
-                      child: Icon(Icons.inventory_2_outlined)),
-                  title: Text(item.key.name),
-                  subtitle: Text(
-                      '${item.key.description}\n${item.key.price.toStringAsFixed(2)} ر.س × ${item.value}'),
-                  trailing: Row(mainAxisSize: MainAxisSize.min, children: [
-                    IconButton(
-                        onPressed: () =>
-                            store.setQuantity(item.key.id, item.value - 1),
-                        icon: const Icon(Icons.remove)),
-                    Text('${item.value}'),
-                    IconButton(
-                        onPressed: () =>
-                            store.setQuantity(item.key.id, item.value + 1),
-                        icon: const Icon(Icons.add))
-                  ])))),
-          const SizedBox(height: 20),
-          const Divider(),
-          Text('ملخص الفاتورة', style: Theme.of(context).textTheme.titleLarge),
-          const SizedBox(height: 6),
-          Text('الإجمالي النهائي: ${store.total.toStringAsFixed(2)} ر.س',
-              style:
-                  const TextStyle(fontSize: 22, fontWeight: FontWeight.bold)),
-          const SizedBox(height: 12),
-          FilledButton(
-              onPressed: () => Navigator.of(context).push(MaterialPageRoute(
-                  builder: (_) => OrderReviewPage(store: store))),
-              child: const Text('مراجعة الطلب')),
-        ])),
-    ]);
-  }
+  Widget build(BuildContext context) => AnimatedBuilder(
+        animation: store,
+        builder: (context, _) {
+          final items = store.cart.entries
+              .map((entry) {
+                final product = store.products.where((p) => p.id == entry.key).firstOrNull;
+                return product == null ? null : MapEntry(product, entry.value);
+              })
+              .whereType<MapEntry<Product, int>>()
+              .toList();
+          return Column(children: [
+            ShellHeader(
+              title: 'السلة',
+              action: items.isEmpty
+                  ? null
+                  : IconButton(
+                      tooltip: 'إفراغ السلة',
+                      onPressed: store.clearCart,
+                      icon: const Icon(Icons.delete_sweep_outlined, color: Colors.white70),
+                    ),
+            ),
+            if (items.isEmpty)
+              Expanded(
+                child: Center(
+                  child: Padding(
+                    padding: const EdgeInsets.all(28),
+                    child: GlassCard(
+                      child: Column(mainAxisSize: MainAxisSize.min, children: [
+                        Container(
+                          width: 78,
+                          height: 78,
+                          decoration: BoxDecoration(shape: BoxShape.circle, color: royalPurple.withOpacity(.15)),
+                          child: const Icon(Icons.shopping_bag_outlined, size: 38, color: royalPurple),
+                        ),
+                        const SizedBox(height: 16),
+                        const Text('سلتك فارغة حالياً', style: TextStyle(fontSize: 19, fontWeight: FontWeight.w800)),
+                        const SizedBox(height: 8),
+                        const Text('أضف المنتجات التي ترغب بها، وستظهر تفاصيلها وكمياتها هنا.', textAlign: TextAlign.center, style: TextStyle(color: Colors.white60)),
+                        const SizedBox(height: 16),
+                        FilledButton.icon(
+                          onPressed: () => Navigator.of(context).push(MaterialPageRoute(builder: (_) => ProductsPage(store: store))),
+                          icon: const Icon(Icons.storefront_outlined),
+                          label: const Text('تصفح المتجر'),
+                        ),
+                      ]),
+                    ),
+                  ),
+                ),
+              )
+            else ...[
+              Expanded(
+                child: ListView.separated(
+                  padding: const EdgeInsets.fromLTRB(16, 4, 16, 14),
+                  itemCount: items.length,
+                  separatorBuilder: (_, __) => const SizedBox(height: 10),
+                  itemBuilder: (_, index) => _CartProductCard(product: items[index].key, quantity: items[index].value, store: store),
+                ),
+              ),
+              SafeArea(
+                top: false,
+                child: Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 0, 16, 14),
+                  child: GlassCard(
+                    padding: const EdgeInsets.all(16),
+                    child: Column(children: [
+                      Row(children: [const Text('الإجمالي الفرعي'), const Spacer(), Text('${store.total.toStringAsFixed(2)} ر.س', style: const TextStyle(fontWeight: FontWeight.bold))]),
+                      const SizedBox(height: 6),
+                      const Row(children: [Text('الخصومات'), Spacer(), Text('لا يوجد خصم مسجل')]),
+                      const Divider(height: 18),
+                      Row(children: [const Text('المجموع النهائي', style: TextStyle(fontSize: 16, fontWeight: FontWeight.w800)), const Spacer(), Text('${store.total.toStringAsFixed(2)} ر.س', style: const TextStyle(fontSize: 18, color: Color(0xFFFFD86B), fontWeight: FontWeight.w900))]),
+                      const SizedBox(height: 12),
+                      SizedBox(
+                        width: double.infinity,
+                        child: FilledButton.icon(
+                          onPressed: () => Navigator.of(context).push(MaterialPageRoute(builder: (_) => OrderReviewPage(store: store))),
+                          icon: const Icon(Icons.lock_outline),
+                          label: const Text('متابعة إلى التحويل البنكي'),
+                        ),
+                      ),
+                    ]),
+                  ),
+                ),
+              ),
+            ],
+          ]);
+        },
+      );
+}
+
+class _CartProductCard extends StatelessWidget {
+  const _CartProductCard({required this.product, required this.quantity, required this.store});
+  final Product product;
+  final int quantity;
+  final LocalStore store;
+
+  @override
+  Widget build(BuildContext context) => GlassCard(
+        padding: const EdgeInsets.all(12),
+        child: Column(children: [
+          Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
+            _ProductVisual(product: product, size: 76),
+            const SizedBox(width: 11),
+            Expanded(child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+              Text(product.name, maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(fontWeight: FontWeight.w800)),
+              const SizedBox(height: 4),
+              Text(product.description.isEmpty ? product.category : product.description, maxLines: 2, overflow: TextOverflow.ellipsis, style: const TextStyle(color: Colors.white60, fontSize: 11)),
+              const SizedBox(height: 6),
+              Text('${product.price.toStringAsFixed(2)} ر.س للوحدة', style: const TextStyle(color: Color(0xFFFFD86B), fontWeight: FontWeight.bold)),
+            ])),
+            IconButton(
+              tooltip: 'حذف المنتج من السلة',
+              onPressed: () => store.setQuantity(product.id, 0),
+              icon: const Icon(Icons.delete_outline, color: Colors.white60),
+            ),
+          ]),
+          const Divider(height: 20),
+          Row(children: [
+            const Text('الكمية', style: TextStyle(color: Colors.white70)),
+            const SizedBox(width: 8),
+            _QuantityButton(icon: Icons.remove, onTap: () => store.setQuantity(product.id, quantity - 1)),
+            Padding(padding: const EdgeInsets.symmetric(horizontal: 14), child: Text('$quantity', style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w800))),
+            _QuantityButton(icon: Icons.add, onTap: () => store.setQuantity(product.id, quantity + 1)),
+            const Spacer(),
+            Text('${(product.price * quantity).toStringAsFixed(2)} ر.س', style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w900)),
+          ]),
+        ]),
+      );
+}
+
+class _QuantityButton extends StatelessWidget {
+  const _QuantityButton({required this.icon, required this.onTap});
+  final IconData icon;
+  final VoidCallback onTap;
+  @override
+  Widget build(BuildContext context) => Material(
+        color: royalPurple.withOpacity(.16),
+        borderRadius: BorderRadius.circular(12),
+        child: InkWell(
+          onTap: onTap,
+          borderRadius: BorderRadius.circular(12),
+          child: SizedBox(width: 34, height: 34, child: Icon(icon, size: 18, color: const Color(0xFFD7B0FF))),
+        ),
+      );
 }
 
 class OrderReviewPage extends StatefulWidget {
@@ -1645,13 +2037,54 @@ class OrderDetailPage extends StatelessWidget {
         ),
         if (order.status == 'مرفوض' && order.rejectionReason.isNotEmpty) Text('سبب الرفض: ${order.rejectionReason}'),
         const SizedBox(height: 12),
-        if (order.status == 'مقبول' || order.status == 'جاهز للتسليم' || order.status == 'مكتمل')
-          const GlassCard(child: Text('تم قبول الطلب. راجع تفاصيل التسليم أو تواصل مع الدعم لاستلام المنتج.'))
+        if (order.status == 'مقبول' || order.status == 'جاهز للتسليم' || order.status == 'مكتمل') ...[
+          const Text('التسليم', style: TextStyle(fontSize: 20, fontWeight: FontWeight.bold)),
+          for (final item in order.items) _OrderDeliveryAction(item: item, store: store),
+        ]
         else
           const Text('لا يتاح استلام المنتج قبل مراجعة التحويل البنكي وقبول الطلب.'),
       ]),
     ),
   );
+}
+
+class _OrderDeliveryAction extends StatelessWidget {
+  const _OrderDeliveryAction({required this.item, required this.store});
+  final Map<String, dynamic> item;
+  final LocalStore store;
+
+  @override
+  Widget build(BuildContext context) {
+    final productId = item['productId'];
+    final product = productId is String
+        ? store.products.where((p) => p.id == productId).firstOrNull
+        : null;
+    if (product == null || product.ipaDownloadUrl.trim().isEmpty) {
+      return Padding(
+        padding: const EdgeInsets.only(top: 8),
+        child: GlassCard(
+          padding: const EdgeInsets.all(14),
+          child: Text('لم يربط المالك ملف تسليم قابلًا للتنزيل بمنتج ${item['name'] ?? ''} بعد.'),
+        ),
+      );
+    }
+    if (!store.canReceiveProduct(product.id)) return const SizedBox.shrink();
+    return Padding(
+      padding: const EdgeInsets.only(top: 8),
+      child: SizedBox(
+        width: double.infinity,
+        child: FilledButton.icon(
+          onPressed: () async {
+            final uri = Uri.tryParse(product.ipaDownloadUrl);
+            final opened = uri != null && await launchUrl(uri, mode: LaunchMode.externalApplication);
+            if (!opened && context.mounted) ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('تعذر فتح ملف التسليم؛ تحقق من رابط الملف وإمكانية الوصول إليه.')));
+          },
+          icon: const Icon(Icons.download_for_offline_outlined),
+          label: Text('استلام ${item['name'] ?? 'المنتج'}'),
+        ),
+      ),
+    );
+  }
 }
 
 class OrdersPage extends StatelessWidget {
@@ -1725,74 +2158,209 @@ class NotificationsPage extends StatelessWidget {
 }
 
 class ProfilePage extends StatelessWidget {
-  const ProfilePage({super.key, required this.store});
+  const ProfilePage({super.key, required this.store, required this.onNavigate});
+  final LocalStore store;
+  final ValueChanged<int> onNavigate;
+
+  @override
+  Widget build(BuildContext context) => AnimatedBuilder(
+        animation: store,
+        builder: (context, _) {
+          final account = store.currentAccount;
+          final avatarExists = account != null && account.avatarPath.isNotEmpty && File(account.avatarPath).existsSync();
+          return ListView(padding: const EdgeInsets.fromLTRB(16, 4, 16, 24), children: [
+            const ShellHeader(title: 'حسابي'),
+            GlassCard(
+              padding: const EdgeInsets.all(16),
+              child: Column(children: [
+                Row(children: [
+                  CircleAvatar(
+                    radius: 34,
+                    backgroundColor: royalPurple.withOpacity(.3),
+                    backgroundImage: avatarExists ? FileImage(File(account!.avatarPath)) : null,
+                    child: avatarExists ? null : Text((account?.name.isNotEmpty ?? false) ? account!.name.substring(0, 1).toUpperCase() : '?', style: const TextStyle(fontSize: 24, fontWeight: FontWeight.bold)),
+                  ),
+                  const SizedBox(width: 12),
+                  Expanded(child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                    Text(account?.name ?? 'حساب محلي', maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 18, fontWeight: FontWeight.w900)),
+                    const SizedBox(height: 3),
+                    Text('@${account?.username ?? ''}', style: const TextStyle(color: Color(0xFFD7B0FF))),
+                    Text(account?.email ?? '', maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(color: Colors.white60, fontSize: 12)),
+                  ])),
+                  IconButton(tooltip: 'تعديل الملف الشخصي', onPressed: account == null ? null : () => showDialog(context: context, builder: (_) => _EditProfileDialog(store: store)), icon: const Icon(Icons.edit_outlined, color: royalPurple)),
+                ]),
+                const SizedBox(height: 14),
+                Row(children: [
+                  _ProfileMetric(label: 'طلباتي', value: '${store.orders.length}', icon: Icons.receipt_long_outlined),
+                  const SizedBox(width: 8),
+                  _ProfileMetric(label: 'المفضلة', value: '${store.favorites.length}', icon: Icons.favorite_border),
+                  const SizedBox(width: 8),
+                  _ProfileMetric(label: 'غير مقروء', value: '${store.unreadNotificationCount}', icon: Icons.notifications_none),
+                ]),
+              ]),
+            ),
+            const SizedBox(height: 16),
+            _ProfileMenuCard(children: [
+              _ProfileMenuTile(icon: Icons.receipt_long_outlined, title: 'طلباتي وسجل الشراء', subtitle: '${store.orders.length} طلب محفوظ محلياً', onTap: () => Navigator.of(context).push(MaterialPageRoute(builder: (_) => OrdersPage(store: store)))),
+              _ProfileMenuTile(icon: Icons.favorite_border, title: 'المفضلة', subtitle: '${store.favorites.length} منتج', onTap: () => onNavigate(2)),
+              _ProfileMenuTile(icon: Icons.notifications_active_outlined, title: 'الإشعارات', subtitle: '${store.unreadNotificationCount} غير مقروء', onTap: () => Navigator.of(context).push(MaterialPageRoute(builder: (_) => NotificationsPage(store: store)))),
+              _ProfileMenuTile(icon: Icons.account_balance_wallet_outlined, title: 'المحفظة', subtitle: 'الدفع الحالي تحويل بنكي يدوي؛ لا يوجد رصيد محفظة', onTap: () => Navigator.of(context).push(MaterialPageRoute(builder: (_) => const WalletInfoPage()))),
+              _ProfileMenuTile(icon: Icons.support_agent_outlined, title: 'الدعم والشكاوى', subtitle: 'تسجيل محلي على هذا الجهاز فقط', onTap: () => Navigator.of(context).push(MaterialPageRoute(builder: (_) => ComplaintPage(store: store)))),
+              _ProfileMenuTile(icon: Icons.settings_outlined, title: 'الإعدادات', subtitle: 'اللغة والمظهر والإشعارات', onTap: () => Navigator.of(context).push(MaterialPageRoute(builder: (_) => SettingsPage(store: store)))),
+            ]),
+            const SizedBox(height: 16),
+            OutlinedButton.icon(
+              style: OutlinedButton.styleFrom(foregroundColor: const Color(0xFFFF8A9B), side: BorderSide(color: const Color(0xFFFF8A9B).withOpacity(.5)), padding: const EdgeInsets.symmetric(vertical: 14)),
+              onPressed: () async {
+                await store.logoutLocal();
+                if (context.mounted) ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('تم تسجيل الخروج من الحساب المحلي.')));
+              },
+              icon: const Icon(Icons.logout),
+              label: const Text('تسجيل الخروج'),
+            ),
+          ]);
+        },
+      );
+}
+
+class _ProfileMetric extends StatelessWidget {
+  const _ProfileMetric({required this.label, required this.value, required this.icon});
+  final String label;
+  final String value;
+  final IconData icon;
+  @override
+  Widget build(BuildContext context) => Expanded(child: Container(
+    padding: const EdgeInsets.symmetric(vertical: 9, horizontal: 4),
+    decoration: BoxDecoration(color: royalPurple.withOpacity(.09), borderRadius: BorderRadius.circular(14), border: Border.all(color: royalPurple.withOpacity(.15))),
+    child: Column(children: [Icon(icon, size: 17, color: royalPurple), const SizedBox(height: 4), Text(value, style: const TextStyle(fontWeight: FontWeight.w900)), Text(label, maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 10, color: Colors.white60))]),
+  ));
+}
+
+class _ProfileMenuCard extends StatelessWidget {
+  const _ProfileMenuCard({required this.children});
+  final List<Widget> children;
+  @override
+  Widget build(BuildContext context) => GlassCard(padding: EdgeInsets.zero, child: Column(children: [
+    for (var i = 0; i < children.length; i++) ...[
+      children[i],
+      if (i != children.length - 1) Divider(height: 1, indent: 58, color: royalPurple.withOpacity(.13)),
+    ],
+  ]));
+}
+
+class _ProfileMenuTile extends StatelessWidget {
+  const _ProfileMenuTile({required this.icon, required this.title, required this.subtitle, required this.onTap});
+  final IconData icon;
+  final String title;
+  final String subtitle;
+  final VoidCallback onTap;
+  @override
+  Widget build(BuildContext context) => ListTile(
+    leading: Container(width: 38, height: 38, decoration: BoxDecoration(color: royalPurple.withOpacity(.13), borderRadius: BorderRadius.circular(12)), child: Icon(icon, color: const Color(0xFFD7B0FF), size: 20)),
+    title: Text(title, style: const TextStyle(fontWeight: FontWeight.w700)),
+    subtitle: Text(subtitle, maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 11, color: Colors.white54)),
+    trailing: const Icon(Icons.chevron_left, color: Colors.white38),
+    onTap: onTap,
+  );
+}
+
+class _EditProfileDialog extends StatefulWidget {
+  const _EditProfileDialog({required this.store});
   final LocalStore store;
   @override
-  Widget build(BuildContext context) =>
-      ListView(padding: const EdgeInsets.all(20), children: [
-        const ShellHeader(title: 'حسابي'),
-        GlassCard(
-            child: ListTile(
-                leading: CircleAvatar(
-                  backgroundColor: royalPurple,
-                  backgroundImage: (store.currentAccount?.avatarPath.isNotEmpty ?? false)
-                      ? FileImage(File(store.currentAccount!.avatarPath))
-                      : null,
-                  child: (store.currentAccount?.avatarPath.isNotEmpty ?? false)
-                      ? null
-                      : Text((store.currentAccount?.name.isNotEmpty ?? false) ? store.currentAccount!.name.substring(0, 1) : '?'),
-                ),
-                title: Text(store.currentAccount?.name ?? 'حساب محلي'),
-                subtitle: Text('@${store.currentAccount?.username ?? ''} • ${store.currentAccount?.email ?? ''}'),
-            )),
-        const SizedBox(height: 18),
-        SwitchListTile(
-            title: const Text('الوضع الداكن'),
-            value: store.dark,
-            onChanged: (v) => store.saveSettings(setDark: v)),
-        ListTile(
-            leading: const Icon(Icons.language),
-            title: const Text('اللغة'),
-            trailing: Text(store.english ? 'English' : 'العربية'),
-            onTap: () => store.saveSettings(setEnglish: !store.english)),
-        ListTile(
-            leading: const Icon(Icons.receipt_long, color: royalPurple),
-            title: const Text('طلباتي'),
-            subtitle: Text('${store.orders.length} طلبات محفوظة'),
-            onTap: () => Navigator.of(context).push(MaterialPageRoute(
-                builder: (_) => OrdersPage(store: store)))),
-        ListTile(
-            leading: const Icon(Icons.notifications_active_outlined, color: royalPurple),
-            title: const Text('إعدادات الإشعارات'),
-            subtitle: const Text('إدارة إذن إشعارات iPhone'),
-            onTap: () async {
-              final permission = await getSystemNotificationPermission();
-              if (permission == 'authorized' || permission == 'provisional') {
-                if (context.mounted) ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('الإشعارات مسموح بها في إعدادات iPhone.')));
-              } else if (permission == 'denied') {
-                await openSystemNotificationSettings();
-              } else {
-                final granted = await requestSystemNotificationPermission();
-                if (context.mounted && granted) ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('أكد iPhone السماح بالإشعارات.')));
-              }
-            },
-        ),
-        ListTile(
-            leading: const Icon(Icons.support_agent, color: royalPurple),
-            title: const Text('إرسال شكوى للمالك'),
-            subtitle: const Text('إرسال ومتابعة حالة الشكوى'),
-            onTap: () => Navigator.of(context).push(MaterialPageRoute(
-                builder: (_) => ComplaintPage(store: store)))),
-        const SizedBox(height: 12),
-        OutlinedButton.icon(
-          onPressed: () async {
-            await store.logoutLocal();
-            if (context.mounted) ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('تم تسجيل الخروج من الحساب المحلي.')));
-          },
-          icon: const Icon(Icons.logout),
-          label: const Text('تسجيل الخروج'),
-        ),
-      ]);
+  State<_EditProfileDialog> createState() => _EditProfileDialogState();
+}
+
+class _EditProfileDialogState extends State<_EditProfileDialog> {
+  late final TextEditingController name = TextEditingController(text: widget.store.currentAccount?.name ?? '');
+  late final TextEditingController username = TextEditingController(text: widget.store.currentAccount?.username ?? '');
+  late String avatarPath = widget.store.currentAccount?.avatarPath ?? '';
+  bool busy = false;
+  @override
+  void dispose() { name.dispose(); username.dispose(); super.dispose(); }
+
+  @override
+  Widget build(BuildContext context) => AlertDialog(
+    title: const Text('تعديل الملف الشخصي'),
+    content: SingleChildScrollView(child: Column(mainAxisSize: MainAxisSize.min, children: [
+      TextField(controller: name, decoration: const InputDecoration(labelText: 'الاسم الكامل')),
+      TextField(controller: username, decoration: const InputDecoration(labelText: 'اسم المستخدم')),
+      const SizedBox(height: 10),
+      OutlinedButton.icon(
+        onPressed: busy ? null : () async {
+          try {
+            final image = await ImagePicker().pickImage(source: ImageSource.gallery, imageQuality: 85);
+            if (image != null && mounted) setState(() => avatarPath = image.path);
+          } catch (error) {
+            if (mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('تعذر اختيار الصورة: $error')));
+          }
+        },
+        icon: const Icon(Icons.photo_camera_back_outlined),
+        label: Text(avatarPath.isEmpty ? 'اختيار صورة الحساب' : 'تغيير صورة الحساب'),
+      ),
+    ])),
+    actions: [
+      TextButton(onPressed: busy ? null : () => Navigator.pop(context), child: const Text('إلغاء')),
+      FilledButton(
+        onPressed: busy ? null : () async {
+          setState(() => busy = true);
+          final error = await widget.store.updateCurrentProfile(name: name.text, username: username.text, avatarPath: avatarPath);
+          if (!mounted) return;
+          if (error != null) { setState(() => busy = false); ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(error))); return; }
+          Navigator.pop(context);
+        },
+        child: busy ? const SizedBox(width: 18, height: 18, child: CircularProgressIndicator(strokeWidth: 2)) : const Text('حفظ'),
+      ),
+    ],
+  );
+}
+
+class SettingsPage extends StatelessWidget {
+  const SettingsPage({super.key, required this.store});
+  final LocalStore store;
+  @override
+  Widget build(BuildContext context) => AnimatedBuilder(animation: store, builder: (context, _) => Scaffold(
+    appBar: AppBar(title: const Text('الإعدادات')),
+    body: ListView(padding: const EdgeInsets.all(16), children: [
+      GlassCard(child: Column(children: [
+        SwitchListTile(title: const Text('الوضع الداكن'), value: store.dark, onChanged: (value) => store.saveSettings(setDark: value)),
+        const Divider(),
+        ListTile(leading: const Icon(Icons.language, color: royalPurple), title: const Text('اللغة'), subtitle: Text(store.english ? 'English' : 'العربية'), trailing: const Icon(Icons.swap_horiz), onTap: () => store.saveSettings(setEnglish: !store.english)),
+      ])),
+      const SizedBox(height: 12),
+      GlassCard(child: ListTile(
+        leading: const Icon(Icons.notifications_active_outlined, color: royalPurple),
+        title: const Text('إذن إشعارات iPhone'),
+        subtitle: const Text('يفتح إعدادات النظام عند الحاجة. لا يعني الإذن وحده أن Push قد تم إعداده.'),
+        onTap: () async {
+          final permission = await getSystemNotificationPermission();
+          if (permission == 'authorized' || permission == 'provisional') {
+            if (context.mounted) ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('أكد iPhone أن الإشعارات مسموح بها.')));
+          } else if (permission == 'denied') {
+            await openSystemNotificationSettings();
+          } else {
+            final granted = await requestSystemNotificationPermission();
+            if (context.mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(granted ? 'أكد iPhone السماح بالإشعارات.' : 'لم يؤكد iPhone السماح بالإشعارات.')));
+          }
+        },
+      )),
+    ]),
+  ));
+}
+
+class WalletInfoPage extends StatelessWidget {
+  const WalletInfoPage({super.key});
+  @override
+  Widget build(BuildContext context) => Scaffold(
+    appBar: AppBar(title: const Text('المحفظة')),
+    body: Padding(padding: const EdgeInsets.all(20), child: GlassCard(child: Column(mainAxisSize: MainAxisSize.min, children: const [
+      Icon(Icons.account_balance_wallet_outlined, size: 48, color: royalPurple),
+      SizedBox(height: 14),
+      Text('لا توجد محفظة أو رصيد إلكتروني مفعّل', style: TextStyle(fontSize: 18, fontWeight: FontWeight.w800), textAlign: TextAlign.center),
+      SizedBox(height: 8),
+      Text('طريقة الدفع الحالية هي التحويل البنكي اليدوي وإرفاق إثبات التحويل. لم نعرض رصيداً غير موجود أو ننشئ بوابة دفع.', textAlign: TextAlign.center, style: TextStyle(color: Colors.white60)),
+    ]))),
+  );
 }
 
 class ComplaintPage extends StatefulWidget {
@@ -1944,6 +2512,12 @@ class AdminPage extends StatelessWidget {
   Widget build(BuildContext context) {
     final pendingOrders =
         store.orders.where((order) => order.status == 'بانتظار الدفع').toList();
+    if (!store.ownerUnlocked) {
+      return Scaffold(
+        appBar: AppBar(title: const Text('لوحة الإدارة')),
+        body: const Center(child: Text('الوصول إلى لوحة المالك يتطلب تحققًا.')),
+      );
+    }
     return Scaffold(
       appBar: AppBar(title: const Text('لوحة الإدارة')),
       body: ListView(

@@ -61,6 +61,72 @@ void main() {
     expect(restored.currentAccount?.username, 'royal-user');
   });
 
+  test('profile edits persist and reject a duplicate username', () async {
+    SharedPreferences.setMockInitialValues({});
+    final store = LocalStore();
+    await store.load();
+    await store.registerLocalAccount(
+      name: 'عميل أول',
+      username: 'first-user',
+      email: 'first@example.test',
+      password: 'local-pass-123',
+    );
+    expect(await store.updateCurrentProfile(name: 'الاسم الجديد', username: 'first-user'), isNull);
+    expect(store.currentAccount?.name, 'الاسم الجديد');
+    await store.logoutLocal();
+    await store.registerLocalAccount(
+      name: 'عميل ثانٍ',
+      username: 'second-user',
+      email: 'second@example.test',
+      password: 'local-pass-456',
+    );
+    await store.logoutLocal();
+    await store.loginLocal('first-user', 'local-pass-123');
+    expect(await store.updateCurrentProfile(name: 'محاولة', username: 'second-user'), isNotNull);
+
+    final restored = LocalStore();
+    await restored.load();
+    expect(restored.currentAccount?.name, 'الاسم الجديد');
+  });
+
+  test('favorites and cart are isolated by local account and restored after login', () async {
+    SharedPreferences.setMockInitialValues({});
+    final store = LocalStore();
+    await store.load();
+    await store.registerLocalAccount(
+      name: 'العميل أ',
+      username: 'customer-a',
+      email: 'customer-a@example.test',
+      password: 'local-pass-123',
+    );
+    final product = Product(
+      id: 'private-product',
+      name: 'منتج محلي',
+      description: 'اختبار العزل',
+      price: 10,
+      category: 'تطبيقات',
+      stock: 4,
+    );
+    store.products.add(product);
+    store.toggleFavorite(product.id);
+    expect(store.addToCart(product), isTrue);
+    await store.persist();
+    await store.logoutLocal();
+
+    await store.registerLocalAccount(
+      name: 'العميل ب',
+      username: 'customer-b',
+      email: 'customer-b@example.test',
+      password: 'local-pass-456',
+    );
+    expect(store.favorites, isEmpty);
+    expect(store.cart, isEmpty);
+    await store.logoutLocal();
+    expect(await store.loginLocal('customer-a', 'local-pass-123'), isNull);
+    expect(store.favorites, contains(product.id));
+    expect(store.cart[product.id], 1);
+  });
+
   test('legacy notification strings migrate and read-all clears unread count', () async {
     SharedPreferences.setMockInitialValues({
       'notifications': ['تم قبول الطلب M-legacy'],
