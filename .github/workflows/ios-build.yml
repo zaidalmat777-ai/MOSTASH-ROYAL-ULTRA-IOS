@@ -54,7 +54,7 @@ jobs:
         run: flutter test
 
       - name: Build unsigned iOS application
-        run: flutter build ios --release --no-codesign --dart-define=MOSTASH_OWNER_PIN=${{ secrets.MOSTASH_OWNER_PIN }}
+        run: flutter build ios --release --no-codesign --dart-define=MOSTASH_OWNER_EMAIL=${{ secrets.MOSTASH_OWNER_EMAIL }}
 
       - name: Verify Bundle ID and create unsigned IPA
         shell: bash

@@ -3,6 +3,7 @@ import 'dart:io';
 import 'dart:math';
 import 'dart:async';
 
+import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:crypto/crypto.dart' as crypto;
@@ -14,7 +15,7 @@ import 'package:url_launcher/url_launcher.dart';
 const royalPurple = Color(0xFF9B5CFF);
 const royalBlack = Color(0xFF17171D);
 const royalCard = Color(0xFF15121F);
-const ownerPin = String.fromEnvironment('MOSTASH_OWNER_PIN');
+const ownerEmail = String.fromEnvironment('MOSTASH_OWNER_EMAIL');
 const deviceProfileUrl = String.fromEnvironment('MOSTASH_DEVICE_PROFILE_URL');
 const signerGuideUrl = String.fromEnvironment('MOSTASH_SIGNER_GUIDE_URL');
 const bankName = String.fromEnvironment('MOSTASH_BANK_NAME', defaultValue: 'الراجحي');
@@ -387,6 +388,13 @@ class LocalStore extends ChangeNotifier {
       if (account.id == id) return account;
     }
     return null;
+  }
+
+  bool get isOwnerAccount {
+    final account = currentAccount;
+    return account != null &&
+        ownerEmail.trim().isNotEmpty &&
+        account.email.toLowerCase() == ownerEmail.trim().toLowerCase();
   }
 
   int get unreadNotificationCount => notifications.where((notification) => !notification.read).length;
@@ -1147,43 +1155,10 @@ class HomePage extends StatelessWidget {
   }
 
   Future<void> _openOwnerGate(BuildContext context) async {
-    if (!context.mounted) return;
-    if (ownerPin.isEmpty) {
-      await showDialog<void>(
-        context: context,
-        builder: (_) => const AlertDialog(
-          title: Text('لوحة المالك غير مهيأة'),
-          content: Text('لم يُضبط MOSTASH_OWNER_PIN في إعدادات البناء. لن نفتح لوحة الإدارة دون رمز سري مضبوط.'),
-        ),
-      );
-      return;
-    }
-    final controller = TextEditingController();
-    final accepted = await showDialog<bool>(
-      context: context,
-      builder: (dialogContext) => AlertDialog(
-        title: const Text('دخول المالك'),
-        content: TextField(
-          controller: controller,
-          autofocus: true,
-          obscureText: true,
-          onSubmitted: (_) => Navigator.pop(dialogContext, controller.text == ownerPin),
-          decoration: const InputDecoration(labelText: 'رمز المالك'),
-        ),
-        actions: [
-          TextButton(onPressed: () => Navigator.pop(dialogContext, false), child: const Text('إلغاء')),
-          FilledButton(onPressed: () => Navigator.pop(dialogContext, controller.text == ownerPin), child: const Text('تحقق')),
-        ],
-      ),
-    );
-    controller.dispose();
-    if (accepted == true && context.mounted) {
-      store.ownerUnlocked = true;
-      await Navigator.push(context, MaterialPageRoute(builder: (_) => AdminPage(store: store)));
-      store.ownerUnlocked = false;
-    } else if (context.mounted) {
-      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('رمز المالك غير صحيح.')));
-    }
+    if (!context.mounted || !store.isOwnerAccount) return;
+    store.ownerUnlocked = true;
+    await Navigator.push(context, MaterialPageRoute(builder: (_) => AdminPage(store: store)));
+    store.ownerUnlocked = false;
   }
 }
 
@@ -1202,12 +1177,10 @@ class _ReferenceHeader extends StatelessWidget {
         top: 12,
         right: 16,
         child: Row(children: [
-          GestureDetector(
-            onLongPress: onOwnerGate,
-            child: IconButton(
-              onPressed: () => Navigator.of(context).push(MaterialPageRoute(builder: (_) => NotificationsPage(store: store))),
-              icon: Badge(label: store.unreadNotificationCount == 0 ? null : Text('${store.unreadNotificationCount}'), child: const Icon(Icons.notifications_rounded, color: Color(0xFFD7B0FF), size: 27)),
-            ),
+          _AdminNotificationButton(
+            store: store,
+            onOwnerLongPress: onOwnerGate,
+            onTap: () => Navigator.of(context).push(MaterialPageRoute(builder: (_) => NotificationsPage(store: store))),
           ),
           IconButton(
             onPressed: () => Navigator.of(context).push(MaterialPageRoute(builder: (_) => ProductsPage(store: store))),
@@ -1235,6 +1208,60 @@ class _ReferenceHeader extends StatelessWidget {
       ),
     ]),
   );
+}
+
+class _AdminNotificationButton extends StatefulWidget {
+  const _AdminNotificationButton({required this.store, required this.onOwnerLongPress, required this.onTap});
+
+  final LocalStore store;
+  final VoidCallback onOwnerLongPress;
+  final VoidCallback onTap;
+
+  @override
+  State<_AdminNotificationButton> createState() => _AdminNotificationButtonState();
+}
+
+class _AdminNotificationButtonState extends State<_AdminNotificationButton> {
+  bool _openedForGesture = false;
+
+  void _openOwnerPanelOnce() {
+    if (_openedForGesture || !widget.store.isOwnerAccount) return;
+    _openedForGesture = true;
+    widget.onOwnerLongPress();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final icon = IconButton(
+      onPressed: widget.onTap,
+      icon: Badge(
+        label: widget.store.unreadNotificationCount == 0
+            ? null
+            : Text('${widget.store.unreadNotificationCount}'),
+        child: const Icon(Icons.notifications_rounded,
+            color: Color(0xFFD7B0FF), size: 27),
+      ),
+    );
+
+    if (!widget.store.isOwnerAccount) return icon;
+
+    return RawGestureDetector(
+      behavior: HitTestBehavior.opaque,
+      gestures: <Type, GestureRecognizerFactory>{
+        LongPressGestureRecognizer:
+            GestureRecognizerFactoryWithHandlers<LongPressGestureRecognizer>(
+          () => LongPressGestureRecognizer(
+            duration: const Duration(milliseconds: 650),
+          ),
+          (recognizer) {
+            recognizer.onLongPress = _openOwnerPanelOnce;
+            recognizer.onLongPressEnd = (_) => _openedForGesture = false;
+          },
+        ),
+      },
+      child: icon,
+    );
+  }
 }
 
 class _HeaderGlowPainter extends CustomPainter {
