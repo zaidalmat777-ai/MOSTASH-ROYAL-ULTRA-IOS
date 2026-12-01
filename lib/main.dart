@@ -11,7 +11,6 @@ import 'package:url_launcher/url_launcher.dart';
 const royalPurple = Color(0xFF9B5CFF);
 const royalBlack = Color(0xFF17171D);
 const royalCard = Color(0xFF15121F);
-const ownerPin = String.fromEnvironment('MOSTASH_OWNER_PIN');
 const deviceProfileUrl = String.fromEnvironment('MOSTASH_DEVICE_PROFILE_URL');
 const signerGuideUrl = String.fromEnvironment('MOSTASH_SIGNER_GUIDE_URL');
 
@@ -613,21 +612,8 @@ class HomePage extends StatelessWidget {
   }
 
   Future<void> _openOwnerGate(BuildContext context) async {
-    if (ownerPin.isEmpty) {
-      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('لوحة المالك غير مفعلة لهذا البناء')));
-      return;
-    }
-    final controller = TextEditingController();
-    final granted = await showDialog<bool>(context: context, builder: (dialogContext) => AlertDialog(
-      title: const Text('دخول المالك'),
-      content: TextField(controller: controller, obscureText: true, autofocus: true, decoration: const InputDecoration(labelText: 'رمز المالك')),
-      actions: [
-        TextButton(onPressed: () => Navigator.pop(dialogContext, false), child: const Text('إلغاء')),
-        FilledButton(onPressed: () => Navigator.pop(dialogContext, controller.text == ownerPin), child: const Text('دخول')),
-      ],
-    ));
-    if (granted == true && context.mounted) Navigator.push(context, MaterialPageRoute(builder: (_) => AdminPage(store: store)));
-    if (granted == false && context.mounted) ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('رمز المالك غير صحيح')));
+    if (!context.mounted) return;
+    await Navigator.push(context, MaterialPageRoute(builder: (_) => AdminPage(store: store)));
   }
 }
 
