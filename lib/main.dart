@@ -1678,7 +1678,7 @@ class OrdersPage extends StatelessWidget {
                               trailing: Text(
                                   '${order.total.toStringAsFixed(2)} ر.س'),
                               onTap: () => Navigator.of(context).push(MaterialPageRoute(
-                                  builder: (_) => OrderDetailPage(order: order, store: store))));
+                                  builder: (_) => OrderDetailPage(order: order, store: store)))));
                     },
                   )),
       ]);
