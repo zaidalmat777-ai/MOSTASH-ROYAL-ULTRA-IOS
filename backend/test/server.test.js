@@ -24,6 +24,22 @@ test('google authentication refuses to pretend when OAuth is not configured', as
   assert.equal(response.body.error, 'google_oauth_not_configured');
 });
 
+test('local registration and login use a hashed password and persistent session', async () => {
+  const registered = await request(app).post('/api/auth/register').send({ name: 'Local User', email: 'local@example.test', password: 'strong-pass-123' });
+  assert.equal(registered.status, 201);
+  assert.match(registered.body.token, /^\S+$/);
+  const credential = db.prepare('SELECT password_hash FROM local_credentials WHERE user_id=?').get(registered.body.user.id);
+  assert.match(credential.password_hash, /^[^:]+:[a-f0-9]{128}$/);
+  assert.notEqual(credential.password_hash, 'strong-pass-123');
+  const wrong = await request(app).post('/api/auth/login').send({ email: 'local@example.test', password: 'wrong-pass' });
+  assert.equal(wrong.status, 401);
+  const login = await request(app).post('/api/auth/login').send({ email: 'local@example.test', password: 'strong-pass-123' });
+  assert.equal(login.status, 200);
+  const me = await request(app).get('/api/me').set('Authorization', `Bearer ${login.body.token}`);
+  assert.equal(me.status, 200);
+  assert.equal(me.body.user.email, 'local@example.test');
+});
+
 test('owner endpoints require a session', async () => {
   const response = await request(app).get('/api/owner/orders');
   assert.equal(response.status, 401);

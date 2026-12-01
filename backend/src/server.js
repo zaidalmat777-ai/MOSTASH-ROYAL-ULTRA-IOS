@@ -25,6 +25,20 @@ for (const migration of fs.readdirSync(path.join(ROOT, 'migrations')).filter((na
 const now = () => new Date().toISOString();
 const id = (prefix) => `${prefix}_${crypto.randomUUID()}`;
 const hash = (value) => crypto.createHash('sha256').update(value).digest('hex');
+function passwordHash(password, salt = crypto.randomBytes(16).toString('hex')) {
+  return `${salt}:${crypto.scryptSync(password, salt, 64).toString('hex')}`;
+}
+function passwordMatches(password, encoded) {
+  const [salt, digest] = String(encoded || '').split(':');
+  if (!salt || !digest) return false;
+  const actual = crypto.scryptSync(password, salt, 64).toString('hex');
+  return crypto.timingSafeEqual(Buffer.from(actual, 'hex'), Buffer.from(digest, 'hex'));
+}
+function issueSession(userId) {
+  const token = crypto.randomBytes(32).toString('base64url');
+  db.prepare('INSERT INTO sessions (id,user_id,token_hash,expires_at,created_at) VALUES (?,?,?,?,?)').run(id('ses'), userId, hash(token), new Date(Date.now() + 7 * 86400000).toISOString(), now());
+  return token;
+}
 const google = new OAuth2Client(process.env.GOOGLE_CLIENT_ID);
 const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 5 * 1024 * 1024 }, fileFilter: (_, file, cb) => cb(null, ['image/png', 'image/jpeg', 'application/pdf'].includes(file.mimetype)) });
 const ipaUpload = multer({
@@ -90,6 +104,24 @@ app.post('/api/auth/google', async (req, res) => {
       .run(id('ses'), user.id, hash(token), new Date(Date.now() + 7 * 86400000).toISOString(), timestamp);
     res.json({ token, user: db.prepare('SELECT id,email,name,role,created_at FROM users WHERE id=?').get(user.id) });
   } catch { res.status(401).json({ error: 'invalid_google_token' }); }
+});
+app.post('/api/auth/register', (req, res) => {
+  const email = String(req.body?.email || '').trim().toLowerCase();
+  const password = String(req.body?.password || '');
+  const name = String(req.body?.name || email.split('@')[0] || '').trim();
+  if (!/^\S+@\S+\.\S+$/.test(email) || password.length < 8 || !name) return res.status(400).json({ error: 'valid_name_email_and_password_required' });
+  if (db.prepare('SELECT id FROM users WHERE email=?').get(email)) return res.status(409).json({ error: 'email_already_registered' });
+  const userId = id('usr'); const timestamp = now();
+  db.prepare('INSERT INTO users (id,google_sub,email,name,role,created_at,updated_at) VALUES (?,?,?,?,?,?,?)').run(userId, `local:${email}`, email, name.slice(0, 120), 'customer', timestamp, timestamp);
+  db.prepare('INSERT INTO local_credentials (user_id,password_hash,created_at,updated_at) VALUES (?,?,?,?)').run(userId, passwordHash(password), timestamp, timestamp);
+  res.status(201).json({ token: issueSession(userId), user: db.prepare('SELECT id,email,name,role,created_at FROM users WHERE id=?').get(userId) });
+});
+app.post('/api/auth/login', (req, res) => {
+  const email = String(req.body?.email || '').trim().toLowerCase();
+  const password = String(req.body?.password || '');
+  const user = db.prepare('SELECT u.*,c.password_hash FROM users u JOIN local_credentials c ON c.user_id=u.id WHERE u.email=?').get(email);
+  if (!user || !passwordMatches(password, user.password_hash)) return res.status(401).json({ error: 'invalid_email_or_password' });
+  res.json({ token: issueSession(user.id), user: { id: user.id, email: user.email, name: user.name, role: user.role, created_at: user.created_at } });
 });
 app.post('/api/auth/logout', auth, (req, res) => { const raw = req.get('authorization').replace(/^Bearer\s+/i, ''); db.prepare('DELETE FROM sessions WHERE token_hash=?').run(hash(raw)); res.status(204).end(); });
 app.get('/api/me', auth, (req, res) => res.json({ user: req.user }));

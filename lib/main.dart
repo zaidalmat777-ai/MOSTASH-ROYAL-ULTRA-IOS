@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:image_picker/image_picker.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -759,7 +760,7 @@ class _RoyalHero extends StatelessWidget {
           Text('اكتشف منتجات موستاش الملكية.',
               style: TextStyle(color: Colors.white70, fontSize: 12)),
           const SizedBox(height: 16),
-          FilledButton(onPressed: onTap, child: const Text('اكتشف المتجر'))
+          FilledButton(onPressed: onTap, child: const Text('اكتشف التطبيقات'))
         ])),
         const SizedBox(width: 12),
         Container(
@@ -821,7 +822,7 @@ class _ProductsPageState extends State<ProductsPage> {
         .toList();
     return Column(children: [
       ShellHeader(
-          title: widget.category == null ? 'المتجر' : widget.category!,
+          title: widget.category == null ? 'التطبيقات' : widget.category!,
           action: const SizedBox.shrink()),
       Padding(
           padding: const EdgeInsets.symmetric(horizontal: 20),
@@ -1071,7 +1072,17 @@ class _OrderReviewPageState extends State<OrderReviewPage> {
         const Divider(),
         Text('الإجمالي: ${store.total.toStringAsFixed(2)} ر.س', style: const TextStyle(fontSize: 21, fontWeight: FontWeight.bold)),
         const SizedBox(height: 16),
-        const GlassCard(child: Padding(padding: EdgeInsets.all(14), child: Text('بيانات التحويل\nالبنك: الراجحي\nاسم المستفيد: مبارك\nIBAN: SA47 8000 0858 6081 1714 3151'))),
+        GlassCard(child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+          const Text('بيانات التحويل\nالبنك: الراجحي\nاسم المستفيد: مبارك\nIBAN: SA47 8000 0858 6081 1714 3151'),
+          TextButton.icon(
+            onPressed: () async {
+              await Clipboard.setData(const ClipboardData(text: 'SA47 8000 0858 6081 1714 3151'));
+              if (mounted) ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('تم نسخ IBAN')));
+            },
+            icon: const Icon(Icons.copy),
+            label: const Text('نسخ IBAN'),
+          ),
+        ])),
         OutlinedButton.icon(
           onPressed: () async {
             try {
@@ -1082,7 +1093,11 @@ class _OrderReviewPageState extends State<OrderReviewPage> {
             }
           },
           icon: const Icon(Icons.upload_file),
-          label: Text(receiptPath.isEmpty ? 'إرفاق صورة التحويل' : 'تم إرفاق صورة التحويل'),
+          label: Text(receiptPath.isEmpty ? 'إرفاق صورة التحويل' : 'استبدال صورة التحويل'),
+        ),
+        if (receiptPath.isNotEmpty) Padding(
+          padding: const EdgeInsets.only(top: 12),
+          child: ClipRRect(borderRadius: BorderRadius.circular(14), child: Image.file(File(receiptPath), height: 180, fit: BoxFit.cover)),
         ),
         const SizedBox(height: 12),
         FilledButton.icon(
