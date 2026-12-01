@@ -14,7 +14,7 @@ import 'package:url_launcher/url_launcher.dart';
 const royalPurple = Color(0xFF9B5CFF);
 const royalBlack = Color(0xFF17171D);
 const royalCard = Color(0xFF15121F);
-const ownerEmail = String.fromEnvironment('MOSTASH_OWNER_EMAIL', defaultValue: 'mba142900@gmail.com');
+const primaryOwnerEmail = 'mba142900@gmail.com';
 const deviceProfileUrl = String.fromEnvironment('MOSTASH_DEVICE_PROFILE_URL');
 const signerGuideUrl = String.fromEnvironment('MOSTASH_SIGNER_GUIDE_URL');
 const bankName = String.fromEnvironment('MOSTASH_BANK_NAME', defaultValue: 'الراجحي');
@@ -392,8 +392,7 @@ class LocalStore extends ChangeNotifier {
   bool get isOwnerAccount {
     final account = currentAccount;
     return account != null &&
-        ownerEmail.trim().isNotEmpty &&
-        account.email.toLowerCase() == ownerEmail.trim().toLowerCase();
+        account.email.trim().toLowerCase() == primaryOwnerEmail;
   }
 
   int get unreadNotificationCount => notifications.where((notification) => !notification.read).length;
