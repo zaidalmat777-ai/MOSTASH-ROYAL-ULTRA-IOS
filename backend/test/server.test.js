@@ -79,3 +79,26 @@ test('product media and digital codes are persisted and deduplicated', async () 
   assert.equal(codes.status, 201);
   assert.equal(codes.body.available, 2);
 });
+
+test('complaints are scoped to the customer and owner can update status', async () => {
+  const timestamp = new Date().toISOString();
+  const customerToken = 'test-complaint-customer-token';
+  const otherToken = 'test-complaint-other-token';
+  const ownerToken = 'test-complaint-owner-token';
+  for (const [userId, googleSub, email, name, role, token] of [
+    ['usr_complaint_customer', 'google-complaint-customer', 'customer@example.test', 'Customer', 'customer', customerToken],
+    ['usr_complaint_other', 'google-complaint-other', 'other@example.test', 'Other', 'customer', otherToken],
+    ['usr_complaint_owner', 'google-complaint-owner', 'complaint-owner@example.test', 'Complaint Owner', 'owner', ownerToken],
+  ]) {
+    db.prepare('INSERT INTO users (id,google_sub,email,name,role,created_at,updated_at) VALUES (?,?,?,?,?,?,?)').run(userId, googleSub, email, name, role, timestamp, timestamp);
+    db.prepare('INSERT INTO sessions (id,user_id,token_hash,expires_at,created_at) VALUES (?,?,?,?,?)').run(`ses_${userId}`, userId, crypto.createHash('sha256').update(token).digest('hex'), new Date(Date.now() + 3600000).toISOString(), timestamp);
+  }
+  const created = await request(app).post('/api/complaints').set('Authorization', `Bearer ${customerToken}`).field('title', 'مشكلة في الطلب').field('content', 'أحتاج مساعدة');
+  assert.equal(created.status, 201);
+  const complaintId = created.body.complaint.id;
+  const otherView = await request(app).get(`/api/complaints/${complaintId}`).set('Authorization', `Bearer ${otherToken}`);
+  assert.equal(otherView.status, 404);
+  const ownerUpdate = await request(app).patch(`/api/owner/complaints/${complaintId}`).set('Authorization', `Bearer ${ownerToken}`).send({ status: 'resolved', ownerReply: 'تمت المعالجة' });
+  assert.equal(ownerUpdate.status, 200);
+  assert.equal(ownerUpdate.body.complaint.status, 'resolved');
+});

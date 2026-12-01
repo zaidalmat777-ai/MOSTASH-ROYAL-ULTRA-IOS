@@ -156,6 +156,7 @@ class LocalStore extends ChangeNotifier {
   final favorites = <String>{};
   final orders = <OrderRecord>[];
   final notifications = <String>[];
+  final complaints = <Map<String, dynamic>>[];
   final devices = <DeviceRegistration>[];
   bool english = false;
   bool dark = true;
@@ -177,6 +178,7 @@ class LocalStore extends ChangeNotifier {
     orders.addAll((_prefs.getStringList('orders') ?? []).map(
         (e) => OrderRecord.fromJson(jsonDecode(e) as Map<String, dynamic>)));
     notifications.addAll(_prefs.getStringList('notifications') ?? []);
+    complaints.addAll((_prefs.getStringList('complaints') ?? []).map((e) => Map<String, dynamic>.from(jsonDecode(e) as Map)));
     devices.addAll((_prefs.getStringList('devices') ?? []).map(
         (e) => DeviceRegistration.fromJson(jsonDecode(e) as Map<String, dynamic>)));
   }
@@ -192,6 +194,7 @@ class LocalStore extends ChangeNotifier {
     await _prefs.setStringList(
         'orders', orders.map((o) => jsonEncode(o.toJson())).toList());
     await _prefs.setStringList('notifications', notifications);
+    await _prefs.setStringList('complaints', complaints.map(jsonEncode).toList());
     await _prefs.setStringList(
         'devices', devices.map((d) => jsonEncode(d.toJson())).toList());
   }
@@ -203,6 +206,12 @@ class LocalStore extends ChangeNotifier {
         createdAt: DateTime.now()));
     await persist();
     notifyListeners();
+  }
+
+  Future<void> addComplaint(String title, String body) async {
+    complaints.insert(0, {'title': title, 'body': body, 'status': 'مفتوحة', 'createdAt': DateTime.now().toIso8601String()});
+    addNotification('تم إرسال الشكوى: $title');
+    await persist();
   }
 
   Future<void> unlinkDevice(DeviceRegistration device) async {
@@ -268,6 +277,12 @@ class LocalStore extends ChangeNotifier {
     notifyListeners();
   }
 
+  Future<void> removeNotification(String message) async {
+    notifications.remove(message);
+    await persist();
+    notifyListeners();
+  }
+
   Future<void> updateOrderStatus(OrderRecord order, String status,
       {String reason = ''}) async {
     order.status = status;
@@ -276,7 +291,7 @@ class LocalStore extends ChangeNotifier {
     await persist();
   }
 
-  Future<OrderRecord?> placeOrder() async {
+  Future<OrderRecord?> placeOrder({String receiptPath = ''}) async {
     if (cart.isEmpty) return null;
     final entries = cart.entries.toList();
     if (entries.any((e) {
@@ -299,7 +314,8 @@ class LocalStore extends ChangeNotifier {
             total: total,
             createdAt: DateTime.now(),
             status: 'بانتظار الدفع',
-            paymentMethod: 'بانتظار اختيار طريقة الدفع');
+            paymentMethod: 'تحويل بنكي',
+            receiptPath: receiptPath);
     orders.insert(0, order);
     for (final entry in entries) {
       final product = products.firstWhere((p) => p.id == entry.key);
@@ -426,7 +442,7 @@ class _RoyalBottomBar extends StatelessWidget {
   Widget build(BuildContext context) {
     final items = [
       (Icons.home_rounded, 'الرئيسية'),
-      (Icons.storefront_rounded, 'المتجر'),
+      (Icons.apps_rounded, 'التطبيقات'),
       (Icons.favorite_rounded, 'المفضلة'),
       (Icons.shopping_bag_rounded, 'السلة'),
       (Icons.person_rounded, 'حسابي')
@@ -486,14 +502,18 @@ class ShellHeader extends StatelessWidget {
       this.onBrandLongPress,
       this.onBrandTap,
       this.onNotifications,
-      this.onAccount});
+      this.onNotificationsLongPress,
+      this.onAccount,
+      this.notificationCount = 0});
   final String title;
   final Widget? action;
   final bool showBrand;
   final VoidCallback? onBrandLongPress;
   final VoidCallback? onBrandTap;
   final VoidCallback? onNotifications;
+  final VoidCallback? onNotificationsLongPress;
   final VoidCallback? onAccount;
+  final int notificationCount;
   @override
   Widget build(BuildContext context) => Padding(
       padding: const EdgeInsets.fromLTRB(20, 18, 20, 12),
@@ -524,11 +544,14 @@ class ShellHeader extends StatelessWidget {
                         .headlineSmall
                         ?.copyWith(fontWeight: FontWeight.w800))),
         if (showBrand) ...[
-          IconButton(
+          GestureDetector(
+            onLongPress: onNotificationsLongPress,
+            child: IconButton(
               onPressed: onNotifications,
-              icon: const Badge(
-                  label: Text('3'),
+              icon: Badge(
+                  label: Text('$notificationCount'),
                   child: Icon(Icons.notifications_none_rounded))),
+          ),
           IconButton(
               onPressed: onAccount,
               icon: const Icon(Icons.account_circle_outlined, size: 27))
@@ -557,8 +580,10 @@ class HomePage extends StatelessWidget {
           title: '',
           showBrand: true,
           onBrandTap: () => Navigator.of(context).pushAndRemoveUntil(MaterialPageRoute(builder: (_) => HomeShell(store: store)), (route) => false),
+          notificationCount: store.notifications.length,
           onBrandLongPress: () => _openOwnerGate(context),
           onNotifications: () => Navigator.of(context).push(MaterialPageRoute(builder: (_) => NotificationsPage(store: store))),
+          onNotificationsLongPress: () => _openOwnerGate(context),
           onAccount: () => Navigator.of(context).push(MaterialPageRoute(builder: (_) => ProfilePage(store: store))),
           action: IconButton(
             onPressed: () => store.saveSettings(setEnglish: !store.english),
@@ -1021,11 +1046,18 @@ class CartPage extends StatelessWidget {
   }
 }
 
-class OrderReviewPage extends StatelessWidget {
+class OrderReviewPage extends StatefulWidget {
   const OrderReviewPage({super.key, required this.store});
   final LocalStore store;
   @override
+  State<OrderReviewPage> createState() => _OrderReviewPageState();
+}
+
+class _OrderReviewPageState extends State<OrderReviewPage> {
+  String receiptPath = '';
+  @override
   Widget build(BuildContext context) {
+    final store = widget.store;
     final items = store.cart.entries.map((entry) {
       final product = store.products.where((p) => p.id == entry.key).firstOrNull;
       return product == null ? null : MapEntry(product, entry.value);
@@ -1039,9 +1071,23 @@ class OrderReviewPage extends StatelessWidget {
         const Divider(),
         Text('الإجمالي: ${store.total.toStringAsFixed(2)} ر.س', style: const TextStyle(fontSize: 21, fontWeight: FontWeight.bold)),
         const SizedBox(height: 16),
+        const GlassCard(child: Padding(padding: EdgeInsets.all(14), child: Text('بيانات التحويل\nالبنك: الراجحي\nاسم المستفيد: مبارك\nIBAN: SA47 8000 0858 6081 1714 3151'))),
+        OutlinedButton.icon(
+          onPressed: () async {
+            try {
+              final file = await ImagePicker().pickImage(source: ImageSource.gallery);
+              if (file != null && mounted) setState(() => receiptPath = file.path);
+            } catch (error) {
+              if (mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('تعذر اختيار إثبات التحويل: $error')));
+            }
+          },
+          icon: const Icon(Icons.upload_file),
+          label: Text(receiptPath.isEmpty ? 'إرفاق صورة التحويل' : 'تم إرفاق صورة التحويل'),
+        ),
+        const SizedBox(height: 12),
         FilledButton.icon(
-          onPressed: items.isEmpty ? null : () async {
-            final order = await store.placeOrder();
+          onPressed: items.isEmpty || receiptPath.isEmpty ? null : () async {
+            final order = await store.placeOrder(receiptPath: receiptPath);
             if (order != null && context.mounted) {
               await Navigator.of(context).pushReplacement(MaterialPageRoute(builder: (_) => OrderDetailPage(order: order)));
             }
@@ -1110,7 +1156,7 @@ class NotificationsPage extends StatelessWidget {
         : ListView.builder(
             padding: const EdgeInsets.all(20),
             itemCount: store.notifications.length,
-            itemBuilder: (_, index) => Card(child: ListTile(leading: const Icon(Icons.notifications_active, color: royalPurple), title: Text(store.notifications[index])))),
+            itemBuilder: (_, index) { final message = store.notifications[index]; return Card(child: ListTile(leading: const Icon(Icons.notifications_active, color: royalPurple), title: Text(message), trailing: IconButton(icon: const Icon(Icons.delete_outline), onPressed: () => store.removeNotification(message)))); }),
   );
 }
 
@@ -1138,18 +1184,51 @@ class ProfilePage extends StatelessWidget {
             trailing: Text(store.english ? 'English' : 'العربية'),
             onTap: () => store.saveSettings(setEnglish: !store.english)),
         ListTile(
-            leading: const Icon(Icons.phone_iphone),
-            title: const Text('MOSTASH DEVICE PROFILE'),
-            subtitle: const Text('إعداد الجهاز وإدارة التسجيل'),
+            leading: const Icon(Icons.receipt_long, color: royalPurple),
+            title: const Text('طلباتي'),
+            subtitle: Text('${store.orders.length} طلبات محفوظة'),
             onTap: () => Navigator.of(context).push(MaterialPageRoute(
-                builder: (_) => DeviceProfilePage(store: store)))),
+                builder: (_) => OrdersPage(store: store)))),
         ListTile(
-            leading: const Icon(Icons.security, color: royalPurple),
-            title: const Text('MOSTASH SIGNER'),
-            subtitle: const Text('توقيع وتثبيت IPA عبر iPASide على Windows'),
+            leading: const Icon(Icons.support_agent, color: royalPurple),
+            title: const Text('إرسال شكوى للمالك'),
+            subtitle: const Text('إرسال ومتابعة حالة الشكوى'),
             onTap: () => Navigator.of(context).push(MaterialPageRoute(
-                builder: (_) => SignerPage(store: store)))),
+                builder: (_) => ComplaintPage(store: store)))),
       ]);
+}
+
+class ComplaintPage extends StatefulWidget {
+  const ComplaintPage({super.key, required this.store});
+  final LocalStore store;
+  @override
+  State<ComplaintPage> createState() => _ComplaintPageState();
+}
+
+class _ComplaintPageState extends State<ComplaintPage> {
+  final title = TextEditingController();
+  final body = TextEditingController();
+  @override
+  Widget build(BuildContext context) => Scaffold(
+        appBar: AppBar(title: const Text('إرسال شكوى للمالك')),
+        body: ListView(padding: const EdgeInsets.all(20), children: [
+          TextField(controller: title, decoration: const InputDecoration(labelText: 'عنوان الشكوى')),
+          const SizedBox(height: 12),
+          TextField(controller: body, maxLines: 6, decoration: const InputDecoration(labelText: 'محتوى الشكوى', border: OutlineInputBorder())),
+          const SizedBox(height: 12),
+          FilledButton.icon(
+            onPressed: () async {
+              if (title.text.trim().isEmpty || body.text.trim().isEmpty) return;
+              await widget.store.addComplaint(title.text.trim(), body.text.trim());
+              if (context.mounted) { ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('تم حفظ الشكوى وإرسالها للمراجعة'))); Navigator.pop(context); }
+            },
+            icon: const Icon(Icons.send),
+            label: const Text('إرسال الشكوى'),
+          ),
+          const Divider(height: 32),
+          for (final complaint in widget.store.complaints) Card(child: ListTile(title: Text(complaint['title'] as String), subtitle: Text('${complaint['body']}\nالحالة: ${complaint['status']}'))),
+        ]),
+      );
 }
 
 class SignerPage extends StatelessWidget {

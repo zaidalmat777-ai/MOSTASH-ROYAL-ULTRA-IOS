@@ -180,6 +180,35 @@ app.post('/api/orders/:id/receipt', auth, upload.single('receipt'), (req, res) =
   db.prepare('UPDATE orders SET status=?,updated_at=? WHERE id=?').run('under_review', now(), order.id); notify(req.user.id, `تم رفع إيصال الطلب ${order.id} وهو قيد المراجعة`); audit(req.user, 'receipt.upload', 'order', order.id, { size: req.file.size, type: req.file.mimetype }); res.status(201).json({ ok: true, status: 'under_review' });
 });
 
+app.get('/api/complaints', auth, (req, res) => {
+  res.json({ complaints: db.prepare('SELECT id,title,content,image_type,status,owner_reply,created_at,updated_at FROM complaints WHERE user_id=? ORDER BY created_at DESC').all(req.user.id) });
+});
+app.post('/api/complaints', auth, upload.single('image'), (req, res) => {
+  const title = String(req.body?.title || '').trim();
+  const content = String(req.body?.content || '').trim();
+  if (!title || !content) return res.status(400).json({ error: 'title_and_content_required' });
+  const complaintId = id('cmp');
+  let imagePath = '';
+  let imageType = '';
+  if (req.file) {
+    imagePath = path.join(RECEIPT_DIR, `${complaintId}${path.extname(req.file.originalname).toLowerCase()}`);
+    fs.writeFileSync(imagePath, req.file.buffer);
+    imageType = req.file.mimetype;
+  }
+  const timestamp = now();
+  db.prepare('INSERT INTO complaints (id,user_id,title,content,image_path,image_type,status,owner_reply,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?)')
+    .run(complaintId, req.user.id, title.slice(0, 200), content.slice(0, 5000), imagePath, imageType, 'open', '', timestamp, timestamp);
+  notify(req.user.id, `تم استلام الشكوى ${complaintId}`);
+  res.status(201).json({ complaint: db.prepare('SELECT id,title,content,image_type,status,owner_reply,created_at,updated_at FROM complaints WHERE id=?').get(complaintId) });
+});
+app.get('/api/complaints/:id', auth, (req, res) => {
+  const complaint = req.user.role === 'owner'
+    ? db.prepare('SELECT c.*,u.email,u.name FROM complaints c JOIN users u ON u.id=c.user_id WHERE c.id=?').get(req.params.id)
+    : db.prepare('SELECT id,title,content,image_type,status,owner_reply,created_at,updated_at FROM complaints WHERE id=? AND user_id=?').get(req.params.id, req.user.id);
+  if (!complaint) return res.sendStatus(404);
+  res.json({ complaint });
+});
+
 app.use('/api/owner', auth, owner);
 app.get('/api/owner/orders', (req, res) => res.json({ orders: db.prepare(`SELECT o.*,u.email,u.name FROM orders o JOIN users u ON u.id=o.user_id ORDER BY o.created_at DESC`).all() }));
 app.patch('/api/owner/orders/:id/status', (req, res) => {
@@ -250,6 +279,19 @@ app.patch('/api/owner/ipa/:id/status', (req, res) => {
 app.get('/api/owner/users', (req,res)=>res.json({users:db.prepare('SELECT id,email,name,role,created_at FROM users ORDER BY created_at DESC').all()}));
 app.get('/api/owner/devices', (req,res)=>res.json({devices:db.prepare('SELECT d.id,d.display_name,d.platform,d.profile_identifier,d.status,d.consented_at,d.self_reported_at,d.verified_at,d.unlinked_at,d.created_at,d.updated_at,u.email,u.name FROM customer_devices d JOIN users u ON u.id=d.user_id ORDER BY d.created_at DESC').all()}));
 app.get('/api/owner/audit', (req,res)=>res.json({logs:db.prepare('SELECT a.*,u.email actor_email FROM audit_logs a JOIN users u ON u.id=a.actor_user_id ORDER BY a.created_at DESC LIMIT 500').all()}));
+app.get('/api/owner/complaints', (req,res)=>res.json({complaints:db.prepare('SELECT c.id,c.title,c.content,c.image_type,c.status,c.owner_reply,c.created_at,c.updated_at,u.email,u.name FROM complaints c JOIN users u ON u.id=c.user_id ORDER BY c.created_at DESC').all()}));
+app.patch('/api/owner/complaints/:id', (req,res)=>{
+  const status = String(req.body?.status || '');
+  const allowed = ['open','in_review','resolved','closed'];
+  if (!allowed.includes(status)) return res.status(400).json({ error: 'invalid_complaint_status' });
+  const complaint = db.prepare('SELECT * FROM complaints WHERE id=?').get(req.params.id);
+  if (!complaint) return res.sendStatus(404);
+  const reply = String(req.body?.ownerReply || '').slice(0, 5000);
+  db.prepare('UPDATE complaints SET status=?,owner_reply=?,updated_at=? WHERE id=?').run(status, reply, now(), complaint.id);
+  notify(complaint.user_id, `تحديث الشكوى ${complaint.id}: ${status}`);
+  audit(req.user, 'complaint.update', 'complaint', complaint.id, { status });
+  res.json({ complaint: db.prepare('SELECT id,title,content,image_type,status,owner_reply,created_at,updated_at FROM complaints WHERE id=?').get(complaint.id) });
+});
 app.get('/api/notifications', auth, (req,res)=>res.json({notifications:db.prepare('SELECT * FROM notifications WHERE user_id=? ORDER BY created_at DESC').all(req.user.id)}));
 
 if (process.env.NODE_ENV !== 'test') app.listen(Number(process.env.PORT || 8080), () => console.log('MOSTASH backend listening on port', process.env.PORT || 8080));
