@@ -701,7 +701,9 @@ class _HomeAppCard extends StatelessWidget {
   final Product product;
   final LocalStore store;
   @override
-  Widget build(BuildContext context) => Padding(
+  Widget build(BuildContext context) {
+    final hasInstallLink = product.ipaDownloadUrl.trim().isNotEmpty;
+    return Padding(
     padding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
     child: InkWell(
       onTap: () => Navigator.push(context, MaterialPageRoute(builder: (_) => ProductDetailPage(product: product, store: store))),
@@ -730,11 +732,18 @@ class _HomeAppCard extends StatelessWidget {
             ]),
           ])),
           const SizedBox(width: 8),
-          SizedBox(width: 82, child: FilledButton(onPressed: product.stock > 0 ? () => Navigator.push(context, MaterialPageRoute(builder: (_) => ProductDetailPage(product: product, store: store))) : null, child: const Text('تثبيت'))),
+          SizedBox(width: 82, child: FilledButton(onPressed: product.stock > 0 ? () async {
+            if (hasInstallLink) {
+              await launchUrl(Uri.parse(product.ipaDownloadUrl), mode: LaunchMode.externalApplication);
+            } else {
+              await Navigator.push(context, MaterialPageRoute(builder: (_) => ProductDetailPage(product: product, store: store)));
+            }
+          } : null, child: Text(hasInstallLink ? 'تثبيت' : 'التفاصيل'))),
         ]),
       ),
     ),
   );
+  }
 }
 
 class _ProductVisual extends StatelessWidget {
