@@ -16,6 +16,9 @@ const royalCard = Color(0xFF15121F);
 const ownerPin = String.fromEnvironment('MOSTASH_OWNER_PIN');
 const deviceProfileUrl = String.fromEnvironment('MOSTASH_DEVICE_PROFILE_URL');
 const signerGuideUrl = String.fromEnvironment('MOSTASH_SIGNER_GUIDE_URL');
+const bankName = String.fromEnvironment('MOSTASH_BANK_NAME', defaultValue: 'الراجحي');
+const bankAccountHolder = String.fromEnvironment('MOSTASH_BANK_ACCOUNT_HOLDER', defaultValue: 'مبارك');
+const bankIban = String.fromEnvironment('MOSTASH_BANK_IBAN', defaultValue: 'SA47 8000 0858 6081 1714 3151');
 
 void main() async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -101,7 +104,9 @@ class OrderRecord {
       this.paymentMethod = 'غير محدد',
       this.customerId = 'local-customer',
       this.rejectionReason = '',
-      this.receiptPath = ''});
+      this.receiptPath = '',
+      this.transferName = '',
+      this.bankReference = ''});
   final String id;
   final List<Map<String, dynamic>> items;
   final double total;
@@ -111,6 +116,8 @@ class OrderRecord {
   String customerId;
   String rejectionReason;
   final String receiptPath;
+  final String transferName;
+  final String bankReference;
 
   Map<String, dynamic> toJson() => {
         'id': id,
@@ -122,6 +129,8 @@ class OrderRecord {
         'customerId': customerId,
         'rejectionReason': rejectionReason,
         'receiptPath': receiptPath,
+        'transferName': transferName,
+        'bankReference': bankReference,
       };
   factory OrderRecord.fromJson(Map<String, dynamic> json) => OrderRecord(
         id: json['id'] as String,
@@ -134,6 +143,8 @@ class OrderRecord {
         customerId: json['customerId'] as String? ?? 'local-customer',
         rejectionReason: json['rejectionReason'] as String? ?? '',
         receiptPath: json['receiptPath'] as String? ?? '',
+        transferName: json['transferName'] as String? ?? '',
+        bankReference: json['bankReference'] as String? ?? '',
       );
 }
 
@@ -608,7 +619,7 @@ class LocalStore extends ChangeNotifier {
     await persist();
   }
 
-  Future<OrderRecord?> placeOrder({String receiptPath = ''}) async {
+  Future<OrderRecord?> placeOrder({String receiptPath = '', String transferName = '', String bankReference = ''}) async {
     if (cart.isEmpty) return null;
     final entries = cart.entries.toList();
     if (entries.any((e) {
@@ -633,7 +644,9 @@ class LocalStore extends ChangeNotifier {
             status: 'بانتظار الدفع',
             paymentMethod: 'تحويل بنكي',
             customerId: currentAccountId ?? 'legacy-customer',
-            receiptPath: receiptPath);
+            receiptPath: receiptPath,
+            transferName: transferName.trim(),
+            bankReference: bankReference.trim());
     orders.insert(0, order);
     for (final entry in entries) {
       final product = products.firstWhere((p) => p.id == entry.key);
@@ -1958,6 +1971,16 @@ class OrderReviewPage extends StatefulWidget {
 
 class _OrderReviewPageState extends State<OrderReviewPage> {
   String receiptPath = '';
+  final transferName = TextEditingController();
+  final bankReference = TextEditingController();
+
+  @override
+  void dispose() {
+    transferName.dispose();
+    bankReference.dispose();
+    super.dispose();
+  }
+
   @override
   Widget build(BuildContext context) {
     final store = widget.store;
@@ -1975,16 +1998,28 @@ class _OrderReviewPageState extends State<OrderReviewPage> {
         Text('الإجمالي: ${store.total.toStringAsFixed(2)} ر.س', style: const TextStyle(fontSize: 21, fontWeight: FontWeight.bold)),
         const SizedBox(height: 16),
         GlassCard(child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-          const Text('بيانات التحويل\nالبنك: الراجحي\nاسم المستفيد: مبارك\nIBAN: SA47 8000 0858 6081 1714 3151'),
+          const Text('بيانات التحويل\nالبنك: $bankName\nاسم صاحب الحساب: $bankAccountHolder\nIBAN: $bankIban'),
           TextButton.icon(
             onPressed: () async {
-              await Clipboard.setData(const ClipboardData(text: 'SA47 8000 0858 6081 1714 3151'));
+              await Clipboard.setData(const ClipboardData(text: bankIban));
               if (mounted) ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('تم نسخ IBAN')));
             },
             icon: const Icon(Icons.copy),
             label: const Text('نسخ IBAN'),
           ),
         ])),
+        const SizedBox(height: 12),
+        TextField(
+          controller: transferName,
+          textInputAction: TextInputAction.next,
+          decoration: const InputDecoration(labelText: 'اسم صاحب التحويل', hintText: 'اكتب الاسم كما يظهر في التحويل'),
+        ),
+        const SizedBox(height: 10),
+        TextField(
+          controller: bankReference,
+          textInputAction: TextInputAction.done,
+          decoration: const InputDecoration(labelText: 'المرجع البنكي', hintText: 'رقم العملية أو المرجع البنكي'),
+        ),
         OutlinedButton.icon(
           onPressed: () async {
             try {
@@ -2003,8 +2038,8 @@ class _OrderReviewPageState extends State<OrderReviewPage> {
         ),
         const SizedBox(height: 12),
         FilledButton.icon(
-          onPressed: items.isEmpty || receiptPath.isEmpty ? null : () async {
-            final order = await store.placeOrder(receiptPath: receiptPath);
+          onPressed: items.isEmpty || receiptPath.isEmpty || transferName.text.trim().isEmpty || bankReference.text.trim().isEmpty ? null : () async {
+            final order = await store.placeOrder(receiptPath: receiptPath, transferName: transferName.text, bankReference: bankReference.text);
             if (order != null && context.mounted) {
               await Navigator.of(context).pushReplacement(MaterialPageRoute(builder: (_) => OrderDetailPage(order: order, store: store)));
             }

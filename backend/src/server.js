@@ -20,7 +20,13 @@ fs.mkdirSync(MEDIA_DIR, { recursive: true });
 export const db = new Database(path.join(DATA_DIR, 'mostash.sqlite'));
 db.pragma('foreign_keys = ON');
 for (const migration of fs.readdirSync(path.join(ROOT, 'migrations')).filter((name) => name.endsWith('.sql')).sort()) {
-  db.exec(fs.readFileSync(path.join(ROOT, 'migrations', migration), 'utf8'));
+  try {
+    db.exec(fs.readFileSync(path.join(ROOT, 'migrations', migration), 'utf8'));
+  } catch (error) {
+    // SQLite has no ALTER TABLE ... ADD COLUMN IF NOT EXISTS. Re-running the
+    // additive bank-transfer migration is safe when those columns already exist.
+    if (migration !== '007_bank_transfer.sql' || !/duplicate column name/i.test(String(error?.message))) throw error;
+  }
 }
 const now = () => new Date().toISOString();
 const id = (prefix) => `${prefix}_${crypto.randomUUID()}`;
@@ -76,6 +82,29 @@ function owner(req, res, next) { if (req.user?.role !== 'owner') return res.stat
 function publicProduct(row) { return { ...row, published: Boolean(row.published), offer: Boolean(row.offer) }; }
 function artifactView(row) { return row ? { id: row.id, original_name: row.original_name, size_bytes: row.size_bytes, sha256: row.sha256, bundle_id: row.bundle_id, version: row.version, signing_status: row.signing_status, created_at: row.created_at, updated_at: row.updated_at } : null; }
 function mediaView(row) { return row ? { id: row.id, product_id: row.product_id, media_type: row.media_type, original_name: row.original_name, mime_type: row.mime_type, size_bytes: row.size_bytes, sha256: row.sha256, created_at: row.created_at } : null; }
+function transferSettings() {
+  return db.prepare('SELECT bank_name,account_holder,iban,updated_at FROM bank_transfer_settings WHERE id=1').get() || { bank_name: '', account_holder: '', iban: '', updated_at: null };
+}
+function sendRangedFile(req, res, filePath, mimeType, downloadName = '') {
+  const stat = fs.statSync(filePath);
+  const range = req.headers.range;
+  res.setHeader('Accept-Ranges', 'bytes');
+  res.setHeader('Cache-Control', 'private, max-age=60');
+  res.type(mimeType || 'application/octet-stream');
+  if (!range) {
+    res.setHeader('Content-Length', stat.size);
+    if (downloadName) res.setHeader('Content-Disposition', `attachment; filename="${downloadName.replace(/"/g, '')}"`);
+    return fs.createReadStream(filePath).pipe(res);
+  }
+  const match = /^bytes=(\d*)-(\d*)$/.exec(range);
+  if (!match) return res.status(416).set('Content-Range', `bytes */${stat.size}`).end();
+  const start = match[1] ? Number(match[1]) : Math.max(0, stat.size - Number(match[2] || 0));
+  const end = match[2] ? Number(match[2]) : stat.size - 1;
+  if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 0 || end < start || end >= stat.size) return res.status(416).set('Content-Range', `bytes */${stat.size}`).end();
+  res.status(206).set({ 'Content-Range': `bytes ${start}-${end}/${stat.size}`, 'Content-Length': end - start + 1 });
+  if (downloadName) res.setHeader('Content-Disposition', `attachment; filename="${downloadName.replace(/"/g, '')}"`);
+  return fs.createReadStream(filePath, { start, end }).pipe(res);
+}
 
 export const app = express();
 app.use(helmet());
@@ -130,11 +159,12 @@ app.get('/api/products', (req, res) => {
   res.json({ products: rows.map(publicProduct) });
 });
 app.get('/api/categories', (_, res) => res.json({ categories: db.prepare('SELECT * FROM categories WHERE published=1 ORDER BY name').all() }));
+app.get('/api/payment-info', (_, res) => res.json({ paymentMethod: 'bank_transfer', bank: transferSettings() }));
 app.get('/api/products/:id/media', (req, res) => res.json({ media: db.prepare('SELECT id,product_id,media_type,original_name,mime_type,size_bytes,sha256,created_at FROM product_media WHERE product_id=? ORDER BY created_at').all(req.params.id) }));
 app.get('/api/products/:id/media/:mediaId', (req, res) => {
   const media = db.prepare('SELECT m.*,p.published FROM product_media m JOIN products p ON p.id=m.product_id WHERE m.id=? AND m.product_id=?').get(req.params.mediaId, req.params.id);
   if (!media || !media.published || !fs.existsSync(media.storage_path)) return res.sendStatus(404);
-  res.type(media.mime_type).download(media.storage_path, media.original_name);
+  return sendRangedFile(req, res, media.storage_path, media.mime_type, media.media_type === 'video' ? '' : media.original_name);
 });
 function canReceiveProduct(user, productId) {
   return user.role === 'owner' || Boolean(db.prepare(`SELECT 1 FROM orders o
@@ -145,7 +175,7 @@ function canReceiveProduct(user, productId) {
 app.get('/api/products/:id/ipa', auth, (req, res) => {
   const artifact = db.prepare('SELECT a.*,p.published FROM product_artifacts a JOIN products p ON p.id=a.product_id WHERE a.product_id=?').get(req.params.id);
   if (!artifact || (!artifact.published && req.user.role !== 'owner') || !canReceiveProduct(req.user, req.params.id) || !fs.existsSync(artifact.storage_path)) return res.sendStatus(404);
-  res.type('application/octet-stream').download(artifact.storage_path, artifact.original_name);
+  return sendRangedFile(req, res, artifact.storage_path, 'application/octet-stream', artifact.original_name);
 });
 app.get('/api/products/:id/ipa/meta', auth, (req, res) => {
   const artifact = db.prepare('SELECT a.*,p.published FROM product_artifacts a JOIN products p ON p.id=a.product_id WHERE a.product_id=?').get(req.params.id);
@@ -182,7 +212,11 @@ app.delete('/api/devices/:id', auth, (req, res) => {
 
 app.post('/api/orders', auth, (req, res) => {
   const items = Array.isArray(req.body?.items) ? req.body.items : [];
-  if (!items.length || !req.body.paymentMethod) return res.status(400).json({ error: 'items_and_payment_method_required' });
+  const paymentMethod = String(req.body?.paymentMethod || '');
+  const transferName = String(req.body?.transferName || '').trim();
+  const bankReference = String(req.body?.bankReference || '').trim();
+  if (!items.length || !paymentMethod) return res.status(400).json({ error: 'items_and_payment_method_required' });
+  if (paymentMethod === 'bank_transfer' && (!transferName || !bankReference)) return res.status(400).json({ error: 'transfer_name_and_bank_reference_required' });
   try {
     const create = db.transaction(() => {
       let total = 0; const snapshots = [];
@@ -193,7 +227,7 @@ app.post('/api/orders', auth, (req, res) => {
         total += product.price * quantity; snapshots.push({ product, quantity });
       }
       const orderId = id('ord');
-      db.prepare('INSERT INTO orders (id,user_id,payment_method,total,created_at,updated_at) VALUES (?,?,?,?,?,?)').run(orderId, req.user.id, req.body.paymentMethod, total, now(), now());
+      db.prepare('INSERT INTO orders (id,user_id,payment_method,total,transfer_name,bank_reference,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?)').run(orderId, req.user.id, paymentMethod, total, transferName, bankReference, now(), now());
       const addItem = db.prepare('INSERT INTO order_items (order_id,product_id,name_snapshot,description_snapshot,price_snapshot,quantity) VALUES (?,?,?,?,?,?)');
       const reduce = db.prepare('UPDATE products SET stock=stock-?,updated_at=? WHERE id=?');
       for (const x of snapshots) { addItem.run(orderId, x.product.id, x.product.name, x.product.description, x.product.price, x.quantity); reduce.run(x.quantity, now(), x.product.id); }
@@ -260,6 +294,16 @@ app.get('/api/complaints/:id', auth, (req, res) => {
 
 app.use('/api/owner', auth, owner);
 app.get('/api/owner/orders', (req, res) => res.json({ orders: db.prepare(`SELECT o.*,u.email,u.name FROM orders o JOIN users u ON u.id=o.user_id ORDER BY o.created_at DESC`).all() }));
+app.get('/api/owner/payment-info', (req, res) => res.json({ bank: transferSettings() }));
+app.patch('/api/owner/payment-info', (req, res) => {
+  const bankName = String(req.body?.bankName || '').trim();
+  const accountHolder = String(req.body?.accountHolder || '').trim();
+  const iban = String(req.body?.iban || '').replace(/\s+/g, ' ').trim();
+  if (!bankName || !accountHolder || !/^([A-Z]{2}\d{2}[A-Z0-9 ]{10,34})$/.test(iban)) return res.status(400).json({ error: 'valid_bank_name_account_holder_and_iban_required' });
+  db.prepare('UPDATE bank_transfer_settings SET bank_name=?,account_holder=?,iban=?,updated_at=? WHERE id=1').run(bankName.slice(0, 120), accountHolder.slice(0, 160), iban.slice(0, 64), now());
+  audit(req.user, 'payment.settings.update', 'bank_transfer_settings', '1');
+  res.json({ bank: transferSettings() });
+});
 app.patch('/api/owner/orders/:id/status', (req, res) => {
   const allowed = ['under_review','accepted','rejected','completed']; const { status, reason = '' } = req.body || {}; if (!allowed.includes(status)) return res.status(400).json({ error: 'invalid_status' });
   const order = db.prepare('SELECT * FROM orders WHERE id=?').get(req.params.id); if (!order) return res.sendStatus(404);

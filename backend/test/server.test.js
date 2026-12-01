@@ -51,6 +51,13 @@ test('public catalog is empty until owner publishes products', async () => {
   assert.deepEqual(response.body.products, []);
 });
 
+test('bank transfer metadata is required and payment info is public', async () => {
+  const info = await request(app).get('/api/payment-info');
+  assert.equal(info.status, 200);
+  assert.equal(info.body.paymentMethod, 'bank_transfer');
+  assert.deepEqual(info.body.bank.bank_name, '');
+});
+
 test('device profile is downloadable without claiming device registration', async () => {
   const response = await request(app).get('/api/device-profile');
   assert.equal(response.status, 200);
@@ -192,7 +199,7 @@ test('purchase delivery requires an accepted order and IPA access is owner-scope
   const created = await request(app)
     .post('/api/orders')
     .set('Authorization', `Bearer ${customerToken}`)
-    .send({ paymentMethod: 'bank_transfer', items: [{ productId, quantity: 1 }] });
+    .send({ paymentMethod: 'bank_transfer', transferName: 'عميل الاختبار', bankReference: 'REF-001', items: [{ productId, quantity: 1 }] });
   assert.equal(created.status, 201);
   const orderId = created.body.order.id;
   const pendingDelivery = await request(app).get(`/api/orders/${orderId}/delivery`).set('Authorization', `Bearer ${customerToken}`);
@@ -219,6 +226,9 @@ test('purchase delivery requires an accepted order and IPA access is owner-scope
     .set('Authorization', `Bearer ${ownerToken}`)
     .send({ status: 'accepted' });
   assert.equal(repeatedAcceptance.body.unchanged, true);
+  const orderRow = db.prepare('SELECT transfer_name,bank_reference FROM orders WHERE id=?').get(orderId);
+  assert.equal(orderRow.transfer_name, 'عميل الاختبار');
+  assert.equal(orderRow.bank_reference, 'REF-001');
 
   const redeemed = await request(app).post(`/api/orders/${orderId}/codes/redeem`).set('Authorization', `Bearer ${customerToken}`);
   assert.equal(redeemed.status, 200);
@@ -230,6 +240,9 @@ test('purchase delivery requires an accepted order and IPA access is owner-scope
   const authorizedDownload = await request(app).get(`/api/products/${productId}/ipa`).set('Authorization', `Bearer ${customerToken}`);
   assert.equal(authorizedDownload.status, 200);
   assert.equal(authorizedDownload.body.toString(), 'test ipa payload');
+  const rangedDownload = await request(app).get(`/api/products/${productId}/ipa`).set('Authorization', `Bearer ${customerToken}`).set('Range', 'bytes=0-3');
+  assert.equal(rangedDownload.status, 206);
+  assert.equal(rangedDownload.body.toString(), 'test');
   const otherCustomerDownload = await request(app).get(`/api/products/${productId}/ipa`).set('Authorization', `Bearer ${otherToken}`);
   assert.equal(otherCustomerDownload.status, 404);
   const otherCustomerOrder = await request(app).get(`/api/orders/${orderId}`).set('Authorization', `Bearer ${otherToken}`);
