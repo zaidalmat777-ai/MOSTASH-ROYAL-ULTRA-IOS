@@ -577,16 +577,10 @@ class HomePage extends StatelessWidget {
     return ListView(
       padding: const EdgeInsets.only(bottom: 30),
       children: [
-        ShellHeader(
-          title: '',
-          showBrand: true,
-          onBrandTap: () => Navigator.of(context).pushAndRemoveUntil(MaterialPageRoute(builder: (_) => HomeShell(store: store)), (route) => false),
-          notificationCount: store.notifications.length,
-          onBrandLongPress: () => _openOwnerGate(context),
-          onNotifications: () => Navigator.of(context).push(MaterialPageRoute(builder: (_) => NotificationsPage(store: store))),
-          onNotificationsLongPress: () => _openOwnerGate(context),
-          onAccount: () => Navigator.of(context).push(MaterialPageRoute(builder: (_) => ProfilePage(store: store))),
-          action: IconButton(onPressed: () => store.saveSettings(setEnglish: !store.english), icon: const Icon(Icons.language)),
+        _ReferenceHeader(
+          store: store,
+          onHome: () => Navigator.of(context).pushAndRemoveUntil(MaterialPageRoute(builder: (_) => HomeShell(store: store)), (route) => false),
+          onOwnerGate: () => _openOwnerGate(context),
         ),
         Padding(padding: const EdgeInsets.symmetric(horizontal: 16), child: _PromoBanner(store: store, onTap: () => _openCategory(context, 'عروض'))),
         const SizedBox(height: 18),
@@ -637,6 +631,69 @@ class HomePage extends StatelessWidget {
   }
 }
 
+class _ReferenceHeader extends StatelessWidget {
+  const _ReferenceHeader({required this.store, required this.onHome, required this.onOwnerGate});
+  final LocalStore store;
+  final VoidCallback onHome;
+  final VoidCallback onOwnerGate;
+
+  @override
+  Widget build(BuildContext context) => SizedBox(
+    height: 154,
+    child: Stack(children: [
+      Positioned.fill(child: CustomPaint(painter: _HeaderGlowPainter())),
+      Positioned(
+        top: 12,
+        right: 16,
+        child: Row(children: [
+          GestureDetector(
+            onLongPress: onOwnerGate,
+            child: IconButton(
+              onPressed: () => Navigator.of(context).push(MaterialPageRoute(builder: (_) => NotificationsPage(store: store))),
+              icon: Badge(label: Text('${store.notifications.length}'), child: const Icon(Icons.notifications_rounded, color: Color(0xFFD7B0FF), size: 27)),
+            ),
+          ),
+          IconButton(
+            onPressed: () => Navigator.of(context).push(MaterialPageRoute(builder: (_) => ProductsPage(store: store))),
+            icon: const Icon(Icons.search_rounded, color: Color(0xFFD7B0FF), size: 29),
+          ),
+        ]),
+      ),
+      Positioned.fill(
+        top: 38,
+        child: GestureDetector(
+          onTap: onHome,
+          child: Column(mainAxisAlignment: MainAxisAlignment.center, children: [
+            Row(mainAxisAlignment: MainAxisAlignment.center, children: const [
+              Text('♛', style: TextStyle(fontSize: 38, color: Color(0xFFFFC857), shadows: [Shadow(color: Color(0xFFFFE8A3), blurRadius: 18)])),
+              SizedBox(width: 9),
+              Text('MOSTASH', style: TextStyle(fontSize: 30, fontWeight: FontWeight.w900, color: Color(0xFFFFD26B), letterSpacing: 1.3, shadows: [Shadow(color: Color(0xFFFF9D2E), blurRadius: 12)])),
+              Text(' ROYAL', style: TextStyle(fontSize: 30, fontWeight: FontWeight.w900, color: Color(0xFFB867FF), letterSpacing: 1.1, shadows: [Shadow(color: Color(0xFF8C36FF), blurRadius: 14)])),
+            ]),
+            const SizedBox(height: 4),
+            const Text('متجرك الملكي بأفضل الأسعار', style: TextStyle(fontSize: 15, color: Colors.white, fontWeight: FontWeight.w600)),
+            const SizedBox(height: 5),
+            Container(width: 220, height: 1, color: const Color(0xFFFFD86B)),
+          ]),
+        ),
+      ),
+    ]),
+  );
+}
+
+class _HeaderGlowPainter extends CustomPainter {
+  @override
+  void paint(Canvas canvas, Size size) {
+    final p = Paint()..shader = const RadialGradient(colors: [Color(0x663F00A8), Color(0x0010182B)]).createShader(Offset.zero & size);
+    canvas.drawRect(Offset.zero & size, p);
+    final glow = Paint()..color = const Color(0x667B35FF)..maskFilter = const MaskFilter.blur(BlurStyle.normal, 28);
+    canvas.drawCircle(Offset(size.width * .18, size.height * .2), 42, glow);
+    canvas.drawCircle(Offset(size.width * .84, size.height * .5), 54, glow);
+  }
+  @override
+  bool shouldRepaint(covariant _HeaderGlowPainter oldDelegate) => false;
+}
+
 class _PromoBanner extends StatelessWidget {
   const _PromoBanner({required this.store, required this.onTap});
   final LocalStore store;
@@ -644,33 +701,56 @@ class _PromoBanner extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final offers = store.publishedProducts.where((p) => p.offer).toList();
+    final offer = offers.isEmpty ? null : offers.first;
     return InkWell(
       onTap: onTap,
-      borderRadius: BorderRadius.circular(28),
+      borderRadius: BorderRadius.circular(30),
       child: Container(
-        height: 178,
-        padding: const EdgeInsets.all(18),
+        height: 286,
+        clipBehavior: Clip.antiAlias,
         decoration: BoxDecoration(
-          borderRadius: BorderRadius.circular(28),
-          gradient: const LinearGradient(colors: [Color(0xFF20103C), Color(0xFF071B2E), Color(0xFF173D3A)]),
-          border: Border.all(color: const Color(0xFFB47CFF), width: 1.5),
-          boxShadow: const [BoxShadow(color: Color(0x553F00FF), blurRadius: 22)],
+          borderRadius: BorderRadius.circular(30),
+          gradient: const LinearGradient(begin: Alignment.topLeft, end: Alignment.bottomRight, colors: [Color(0xFF0A1230), Color(0xFF20104A), Color(0xFF06372F)]),
+          border: Border.all(color: const Color(0xFFC288FF), width: 2),
+          boxShadow: const [BoxShadow(color: Color(0x88721BFF), blurRadius: 25), BoxShadow(color: Color(0x6636E7A6), blurRadius: 16)],
         ),
-        child: Row(children: [
-          Expanded(child: Column(crossAxisAlignment: CrossAxisAlignment.start, mainAxisAlignment: MainAxisAlignment.center, children: [
-            const Text('♛  MOSTASH ROYAL', style: TextStyle(color: Color(0xFFFFD86B), fontWeight: FontWeight.bold, letterSpacing: 1)),
-            const SizedBox(height: 10),
-            Text(offers.isEmpty ? 'منتجاتك الرقمية في مكان واحد' : 'عرض خاص على ${offers.first.name}', style: const TextStyle(fontSize: 20, fontWeight: FontWeight.w900)),
-            const SizedBox(height: 7),
-            Text(offers.isEmpty ? 'تصفح التطبيقات المنشورة' : 'اكتشف العرض المتاح الآن', style: const TextStyle(color: Colors.white70)),
-            const SizedBox(height: 12),
-            const Text('استكشف الآن  ‹', style: TextStyle(color: Color(0xFFD0A7FF), fontWeight: FontWeight.bold)),
-          ])),
-          const Text('♛', style: TextStyle(fontSize: 64, color: Color(0xFFFFC857), shadows: [Shadow(color: Color(0xFF8A2BE2), blurRadius: 24)])),
+        child: Stack(children: [
+          Positioned.fill(child: CustomPaint(painter: _BannerGlowPainter())),
+          Positioned(left: -18, bottom: -26, child: Container(width: 220, height: 180, decoration: const BoxDecoration(shape: BoxShape.circle, gradient: RadialGradient(colors: [Color(0xCC5123C9), Color(0x00241B55)])))),
+          Positioned(right: -20, top: -38, child: Container(width: 190, height: 190, decoration: const BoxDecoration(shape: BoxShape.circle, gradient: RadialGradient(colors: [Color(0xAA19D69F), Color(0x00203E48)])))),
+          Positioned(left: 14, bottom: 14, child: const Text('♛', style: TextStyle(fontSize: 120, color: Color(0x66A87CFF), shadows: [Shadow(color: Color(0xFF8D3BFF), blurRadius: 24)]))),
+          Positioned.fill(child: Padding(padding: const EdgeInsets.symmetric(horizontal: 22, vertical: 22), child: Column(crossAxisAlignment: CrossAxisAlignment.end, children: [
+            Container(padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 7), decoration: BoxDecoration(color: const Color(0xCC841CFF), borderRadius: BorderRadius.circular(22), boxShadow: const [BoxShadow(color: Color(0xFFB026FF), blurRadius: 14)]), child: Text(offer == null ? 'MOSTASH ROYAL' : 'عرض خاص  ♛', style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w900))),
+            const Spacer(),
+            Text(offer == null ? 'منتجاتك الرقمية\nبلمسة ملكية' : offer.name, textAlign: TextAlign.right, maxLines: 2, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 27, height: 1.05, fontWeight: FontWeight.w900, color: Colors.white, shadows: [Shadow(color: Color(0xFF9F35FF), blurRadius: 12)])),
+            const SizedBox(height: 8),
+            Text(offer == null ? 'اكتشف التطبيقات المنشورة الآن' : '${offer.price.toStringAsFixed(2)} ر.س', style: const TextStyle(fontSize: 18, color: Color(0xFFFFD76B), fontWeight: FontWeight.bold)),
+            const SizedBox(height: 14),
+            Align(alignment: Alignment.centerRight, child: Container(padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 10), decoration: BoxDecoration(borderRadius: BorderRadius.circular(24), gradient: const LinearGradient(colors: [Color(0xFFB92EFF), Color(0xFF5E16C6)]), border: Border.all(color: const Color(0xFFE4BDFF)), boxShadow: const [BoxShadow(color: Color(0xFF8B25FF), blurRadius: 14)]), child: const Text('استكشف العرض الآن  ‹', style: TextStyle(fontWeight: FontWeight.bold)))),
+            const SizedBox(height: 9),
+            Center(child: Row(mainAxisSize: MainAxisSize.min, children: [for (var i = 0; i < 4; i++) Container(width: i == 0 ? 22 : 8, height: 8, margin: const EdgeInsets.symmetric(horizontal: 4), decoration: BoxDecoration(borderRadius: BorderRadius.circular(8), color: i == 0 ? const Color(0xFFBD42FF) : Colors.white38))])),
+          ]))),
         ]),
       ),
     );
   }
+}
+
+class _BannerGlowPainter extends CustomPainter {
+  @override
+  void paint(Canvas canvas, Size size) {
+    final p = Paint()..color = const Color(0x33FFFFFF);
+    for (var i = 0; i < 18; i++) {
+      final x = (i * 47.0) % size.width;
+      final y = (i * 29.0) % size.height;
+      canvas.drawCircle(Offset(x, y), i.isEven ? 1.8 : 1, p);
+    }
+    final line = Paint()..color = const Color(0x556E39FF)..strokeWidth = 1.2;
+    canvas.drawLine(Offset(0, size.height * .72), Offset(size.width * .55, 0), line);
+    canvas.drawLine(Offset(size.width * .35, size.height), Offset(size.width, size.height * .25), line);
+  }
+  @override
+  bool shouldRepaint(covariant _BannerGlowPainter oldDelegate) => false;
 }
 
 class _CategoryChip extends StatelessWidget {
